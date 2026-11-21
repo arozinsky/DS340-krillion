@@ -1,0 +1,514 @@
+"""
+Generalizable Krillion Candidate Answer-Bank Generator (Precision-Focused).
+
+New in this version:
+  - Zero prompt-specific overfitting in system prompts (universal Canonical Headword rule)
+  - Strategy switch: --strategy self_consistency (high precision) vs. multi_angle (high recall)
+  - Confidence-scored LLM verifier (1-5 scale; keeps >= MIN_CONFIDENCE)
+  - Random sampling across all 861 prompts (--sample 10 --seed 42)
+
+Terminal Usage:
+  python generate_candidates.py --sample 10 --strategy self_consistency
+  python generate_candidates.py --sample 10 --strategy multi_angle
+"""
+import argparse
+import json
+import os
+import re
+import time
+from collections import Counter
+from pathlib import Path
+
+import pandas as pd
+import requests
+from openai import OpenAI
+
+# ===========================================================================
+# MANUAL CONFIGURATION
+# ===========================================================================
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "sk-YOUR-KEY-HERE")  # <--- MANUAL CHANGE
+WIKIDATA_EMAIL = "your_email@school.edu"                          # <--- MANUAL CHANGE
+
+MODEL_ID = "gpt-4o-mini"
+INPUT_COST_PER_M = 0.15
+OUTPUT_COST_PER_M = 0.60
+
+DEFAULT_SAMPLE = 10               # Random prompts to test (set to None for all)
+DEFAULT_SEED = 42                 # Reproducible random sample
+DEFAULT_STRATEGY = "self_consistency"  # "self_consistency" or "multi_angle"
+MIN_CONFIDENCE = 4                # Verifier threshold (1-5); 4 or 5 = high precision
+
+PROMPTS_CSV = Path("data/prompts.csv")
+ANSWERS_CSV = Path("data/answers.csv")
+OUT_CSV = Path("data/candidates.csv")
+WIKI_CACHE = Path("data/wikidata_cache")
+# ===========================================================================
+
+WIKIDATA_SPARQL_URL = "https://query.wikidata.org/sparql"
+WIKIDATA_SEARCH_URL = "https://www.wikidata.org/w/api.php"
+WIKIDATA_HEADERS = {
+    "User-Agent": f"DS340-Krillion-Project/1.0 (mailto:{WIKIDATA_EMAIL})",
+    "Accept": "application/sparql-results+json",
+    "Accept-Encoding": "gzip, deflate",
+}
+
+TOKEN_USAGE = {"input": 0, "output": 0}
+CLIENT: OpenAI | None = None
+
+
+# ---------------------------------------------------------------------------
+# 1. OpenAI Helper & Text Utilities
+# ---------------------------------------------------------------------------
+
+def init_openai_client() -> OpenAI:
+    if not OPENAI_API_KEY or OPENAI_API_KEY == "sk-YOUR-KEY-HERE":
+        raise ValueError("Set OPENAI_API_KEY in your environment or at the top of the script.")
+    return OpenAI(api_key=OPENAI_API_KEY)
+
+
+def call_llm(
+    system_msg: str,
+    user_msg: str,
+    temperature: float = 0.0,
+    max_tokens: int = 700,
+    max_retries: int = 3,
+) -> str:
+    for attempt in range(max_retries):
+        try:
+            resp = CLIENT.chat.completions.create(
+                model=MODEL_ID,
+                messages=[
+                    {"role": "system", "content": system_msg},
+                    {"role": "user", "content": user_msg},
+                ],
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            if resp.usage:
+                TOKEN_USAGE["input"] += resp.usage.prompt_tokens
+                TOKEN_USAGE["output"] += resp.usage.completion_tokens
+            return (resp.choices[0].message.content or "").strip()
+        except Exception as e:
+            wait = 2 * (attempt + 1)
+            print(f"  [OpenAI retry {attempt + 1}/{max_retries}] {e} (waiting {wait}s)")
+            time.sleep(wait)
+    return ""
+
+
+def normalize(text: str) -> str:
+    text = str(text).lower().strip()
+    text = re.sub(r"[^\w\s]", "", text)
+    return re.sub(r"\s+", " ", text)
+
+
+def apply_letter_filter(prompt_text: str, candidates: set[str]) -> set[str]:
+    """Hard rule-based filter for prompts with explicit letter constraints."""
+    p = prompt_text.lower()
+
+    m_contains = re.search(r"(?:with|containing|contains|has) (?:the letter |a )?['\"]?([a-z])['\"]? in its name", p)
+    if m_contains:
+        letter = m_contains.group(1)
+        return {c for c in candidates if letter in c.lower()}
+
+    m_starts = re.search(r"start(?:s|ing)? with (?:the letter )?['\"]?([a-z])['\"]?\b", p)
+    if m_starts:
+        letter = m_starts.group(1)
+        return {c for c in candidates if c.lower().startswith(letter)}
+
+    m_ends = re.search(r"end(?:s|ing)? (?:with|in) (?:the letter )?['\"]?([a-z])['\"]?\b", p)
+    if m_ends:
+        letter = m_ends.group(1)
+        return {c for c in candidates if c.lower().endswith(letter)}
+
+    return candidates
+
+
+def parse_lines(raw_text: str) -> list[str]:
+    items = []
+    for line in raw_text.splitlines():
+        cleaned = re.sub(r"^[\d\-\.\*\)\s]+", "", line).strip()
+        # Filter out empty lines or overly wordy sentences (> 4 words)
+        if cleaned and len(cleaned) < 50 and len(cleaned.split()) <= 4:
+            items.append(cleaned)
+    return items
+
+
+# ---------------------------------------------------------------------------
+# 2. Generalizable Wikidata Entity-Linking (Strict Precision Routing)
+# ---------------------------------------------------------------------------
+
+def extract_core_concept(prompt_text: str) -> str | None:
+    """Maps a prompt to a Wikidata class ONLY if the full category is a clean taxonomic class."""
+    sys_msg = (
+        "Determine if the trivia prompt asks for members of a single, standard, well-defined "
+        "encyclopedic class (ignoring any letter-based spelling rules). "
+        "If the prompt includes subjective criteria, functional qualifiers, numeric thresholds, "
+        "or everyday phrasing that does not map 1-to-1 to a single Wikidata class, output NONE. "
+        "Output ONLY the 1 to 3 word singular class name, or NONE."
+    )
+    concept = call_llm(sys_msg, f"Prompt: {prompt_text}", temperature=0.0, max_tokens=20)
+    concept = concept.strip("\"'., ")
+    if not concept or concept.upper() == "NONE":
+        return None
+    return concept
+
+
+def search_wikidata_qids(concept: str, limit: int = 5) -> list[dict]:
+    try:
+        r = requests.get(
+            WIKIDATA_SEARCH_URL,
+            params={
+                "action": "wbsearchentities",
+                "search": concept,
+                "language": "en",
+                "format": "json",
+                "limit": limit,
+            },
+            headers=WIKIDATA_HEADERS,
+            timeout=15,
+        )
+        r.raise_for_status()
+        return [
+            {
+                "id": item["id"],
+                "label": item.get("label", ""),
+                "description": item.get("description", "no description"),
+            }
+            for item in r.json().get("search", [])
+        ]
+    except Exception as e:
+        print(f"  [Wikidata search error] {e}")
+        return []
+
+
+def select_best_qid(prompt_text: str, qid_options: list[dict]) -> str | None:
+    if not qid_options:
+        return None
+    options_str = "\n".join(
+        f"{opt['id']}: {opt['label']} — {opt['description']}" for opt in qid_options
+    )
+    sys_msg = (
+        "Pick the single Wikidata Q-ID whose instances are exact valid answers to the trivia prompt. "
+        "If none match closely, output NONE. Output ONLY the Q-ID or NONE."
+    )
+    choice = call_llm(
+        sys_msg,
+        f"Prompt: {prompt_text}\n\nOptions:\n{options_str}",
+        temperature=0.0,
+        max_tokens=15,
+    )
+    m = re.search(r"Q\d+", choice)
+    valid_ids = {opt["id"] for opt in qid_options}
+    return m.group(0) if (m and m.group(0) in valid_ids) else None
+
+
+def query_wikidata_cached(qid: str, sparql_query: str, max_retries: int = 3) -> set[str]:
+    WIKI_CACHE.mkdir(parents=True, exist_ok=True)
+    cache_file = WIKI_CACHE / f"{qid}.json"
+    if cache_file.exists():
+        return set(json.loads(cache_file.read_text(encoding="utf-8")))
+
+    answers = set()
+    for attempt in range(max_retries):
+        try:
+            r = requests.post(
+                WIKIDATA_SPARQL_URL,
+                data={"query": sparql_query},
+                headers=WIKIDATA_HEADERS,
+                timeout=45,
+            )
+            if r.status_code == 429:
+                wait = int(r.headers.get("Retry-After", 10 * (attempt + 1)))
+                print(f"  [Wikidata 429: {qid}] Waiting {wait}s...")
+                time.sleep(wait)
+                continue
+
+            r.raise_for_status()
+            for row in r.json().get("results", {}).get("bindings", []):
+                if "itemLabel" in row:
+                    val = row["itemLabel"]["value"].strip()
+                    if val and not re.match(r"^Q\d+$", val) and len(val.split()) <= 4:
+                        answers.add(val)
+
+            cache_file.write_text(json.dumps(sorted(answers), ensure_ascii=False), encoding="utf-8")
+            time.sleep(3)
+            return answers
+        except Exception as e:
+            print(f"  [Wikidata error: {qid}] {e}")
+            time.sleep(5)
+    return answers
+
+
+def get_wikidata_candidates(prompt_text: str) -> set[str]:
+    concept = extract_core_concept(prompt_text)
+    if not concept:
+        print("  Wikidata skipped (no 1-to-1 encyclopedic class)")
+        return set()
+
+    qid = select_best_qid(prompt_text, search_wikidata_qids(concept))
+    if not qid:
+        print(f"  Wikidata skipped (no matching Q-ID for '{concept}')")
+        return set()
+
+    print(f"  Wikidata auto-linked: '{concept}' -> {qid}")
+    universal_query = f"""
+    SELECT DISTINCT ?itemLabel WHERE {{
+      ?item wdt:P31 wd:{qid}.
+      FILTER NOT EXISTS {{ ?item wdt:P576 [] }}
+      SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en". }}
+    }} LIMIT 500
+    """
+    fetched = query_wikidata_cached(qid, universal_query)
+    print(f"  Wikidata [{qid}] fetched: {len(fetched)} raw items")
+    return apply_letter_filter(prompt_text, fetched)
+
+
+# ---------------------------------------------------------------------------
+# 3. LLM Generation Strategies (Self-Consistency vs. Multi-Angle)
+# ---------------------------------------------------------------------------
+
+CANONICAL_RULES = (
+    "STRICT FORMATTING RULES:\n"
+    "1. Output ONLY standard, canonical dictionary terms or Wikipedia article titles (typically 1-3 words).\n"
+    "2. Never output descriptive phrases, explanations, parentheticals, or possessive paraphrases.\n"
+    "3. If the category has fewer valid answers than requested, stop early—never pad with stretches.\n"
+    "4. Output ONLY a newline-separated list with no numbering or bullets."
+)
+
+
+def generate_self_consistency_llm(prompt_text: str, n_passes: int = 3, min_votes: int = 2) -> set[str]:
+    """Runs N independent passes and keeps candidates confirmed across >= min_votes passes."""
+    sys_msg = (
+        "List up to 35 strictly valid, canonical answers to the trivia prompt, mixing well-known "
+        "answers with real, established less-common answers.\n" + CANONICAL_RULES
+    )
+    votes = Counter()
+    canonical_display = {}
+
+    for _ in range(n_passes):
+        raw = call_llm(sys_msg, f"Prompt: {prompt_text}", temperature=0.65, max_tokens=600)
+        pass_seen = set()
+        for item in parse_lines(raw):
+            norm = normalize(item)
+            if norm and norm not in pass_seen:
+                pass_seen.add(norm)
+                votes[norm] += 1
+                canonical_display.setdefault(norm, item)
+
+    kept = {canonical_display[norm] for norm, count in votes.items() if count >= min_votes}
+    return apply_letter_filter(prompt_text, kept)
+
+
+def generate_multi_angle_llm(prompt_text: str) -> set[str]:
+    """Runs 3 complementary passes (baseline, deep-cut, cross-domain) with canonical rules."""
+    angles = [
+        (0.3, "List up to 30 well-known, indisputable canonical answers to the trivia prompt.\n" + CANONICAL_RULES),
+        (0.65, "List up to 30 less-common, 'deep cut' canonical answers that are still 100% real and established.\n" + CANONICAL_RULES),
+        (0.6, "List up to 30 diverse canonical answers spanning different regions, eras, or sub-types.\n" + CANONICAL_RULES),
+    ]
+    candidates = set()
+    for temp, sys_msg in angles:
+        raw = call_llm(sys_msg, f"Prompt: {prompt_text}", temperature=temp, max_tokens=600)
+        candidates.update(parse_lines(raw))
+    return apply_letter_filter(prompt_text, candidates)
+
+
+# ---------------------------------------------------------------------------
+# 4. Confidence-Scored Validity Verification Layer
+# ---------------------------------------------------------------------------
+
+def verify_candidates_llm(
+    prompt_text: str, candidates: list[str], min_confidence: int = MIN_CONFIDENCE, batch_size: int = 30
+) -> set[str]:
+    """Scores each candidate 1-5 on canonical validity and keeps only >= min_confidence."""
+    if not candidates:
+        return set()
+
+    verified = set()
+    sys_msg = (
+        "You are a strict trivia answer-bank editor. Rate each candidate from 1 to 5 on whether it "
+        "belongs in an official trivia answer bank for the prompt:\n"
+        "  5 = Indisputable, exact canonical name/title that strictly obeys every rule\n"
+        "  4 = Valid canonical answer, slightly less common\n"
+        "  3 = Borderline, arguable, or slightly non-canonical phrasing\n"
+        "  2 = Too descriptive/generic, wrong subcategory, or stretched\n"
+        "  1 = Factually invalid or violates a prompt constraint\n"
+        "Output ONLY lines in the exact format: Candidate | Score"
+    )
+
+    for i in range(0, len(candidates), batch_size):
+        batch = candidates[i : i + batch_size]
+        batch_str = "\n".join(batch)
+        generated = call_llm(
+            sys_msg,
+            f"Prompt: {prompt_text}\n\nCandidates:\n{batch_str}",
+            temperature=0.0,
+            max_tokens=700,
+        )
+        batch_norm = {normalize(c): c for c in batch}
+        for line in generated.splitlines():
+            if "|" not in line:
+                continue
+            cand_part, score_part = line.rsplit("|", 1)
+            m = re.search(r"[1-5]", score_part)
+            norm = normalize(re.sub(r"^[\d\-\.\*\)\s]+", "", cand_part).strip())
+            if m and int(m.group(0)) >= min_confidence and norm in batch_norm:
+                verified.add(batch_norm[norm])
+
+    return apply_letter_filter(prompt_text, verified)
+
+
+# ---------------------------------------------------------------------------
+# 5. Evaluation & Cost Reporting
+# ---------------------------------------------------------------------------
+
+def print_evaluation(cands: pd.DataFrame, prompts_df: pd.DataFrame):
+    if not ANSWERS_CSV.exists() or cands.empty:
+        return
+
+    ans = pd.read_csv(ANSWERS_CSV)
+    prompts_map = prompts_df.set_index("prompt_uid")["prompt_text"].to_dict()
+    tested_uids = cands["prompt_uid"].unique()
+    ans = ans[ans["prompt_uid"].isin(tested_uids)].copy()
+    if ans.empty:
+        return
+
+    cands = cands.copy()
+    cands["norm"] = cands["candidate"].apply(normalize)
+    ans["norm"] = ans["answer"].apply(normalize)
+
+    valid_map = ans.groupby("prompt_uid")["norm"].apply(set).to_dict()
+    cand_map = cands.groupby("prompt_uid")["norm"].apply(set).to_dict()
+
+    cands["is_playable"] = cands.apply(
+        lambda r: r["norm"] in valid_map.get(r["prompt_uid"], set()), axis=1
+    )
+    ans["was_found"] = ans.apply(
+        lambda r: r["norm"] in cand_map.get(r["prompt_uid"], set()), axis=1
+    )
+
+    print("\n" + "=" * 65)
+    print(f"OVERALL PLAYABLE ACCURACY (Precision): {cands['is_playable'].mean():.1%} "
+          f"({cands['is_playable'].sum()}/{len(cands)} generated candidates are valid)")
+    print(f"OVERALL ANSWER BANK COVERAGE (Recall): {ans['was_found'].mean():.1%} "
+          f"({ans['was_found'].sum()}/{len(ans)} ground-truth answers found)")
+    print("=" * 65)
+
+    print("\n--- Playable Accuracy by Source ---")
+    src_stats = cands.groupby("source")["is_playable"].agg(
+        generated="count", playable="sum", accuracy="mean"
+    )
+    src_stats["accuracy"] = src_stats["accuracy"].map("{:.1%}".format)
+    print(src_stats)
+
+    print("\n--- Coverage (Recall) by Krillion Tier ---")
+    tier_stats = ans.groupby("tier")["was_found"].agg(
+        total_in_bank="count", found="sum", recall="mean"
+    )
+    tier_stats["recall"] = tier_stats["recall"].map("{:.1%}".format)
+    print(tier_stats)
+
+    print("\n--- Per-Prompt Breakdown ---")
+    for uid in tested_uids:
+        sub_c = cands[cands["prompt_uid"] == uid]
+        sub_a = ans[ans["prompt_uid"] == uid]
+        prec = sub_c["is_playable"].mean()
+        rec = sub_a["was_found"].mean()
+        invalid_examples = sub_c[~sub_c["is_playable"]]["candidate"].head(4).tolist()
+        print(f"\n{uid}: {prompts_map.get(uid, '')} (bank={len(sub_a)})")
+        print(f"  Playable Accuracy: {prec:.1%} ({sub_c['is_playable'].sum()}/{len(sub_c)}) | Recall: {rec:.1%}")
+        if invalid_examples:
+            print(f"  Sample invalid:    {invalid_examples}")
+
+
+def print_cost_summary(n_prompts: int):
+    in_tok = TOKEN_USAGE["input"]
+    out_tok = TOKEN_USAGE["output"]
+    cost = (in_tok / 1_000_000) * INPUT_COST_PER_M + (out_tok / 1_000_000) * OUTPUT_COST_PER_M
+    print("\n--- OpenAI API Usage & Estimated Cost ---")
+    print(f"Prompts processed: {n_prompts}")
+    print(f"Tokens used:       {in_tok:,} input | {out_tok:,} output")
+    print(f"Estimated cost:    ${cost:.4f} (avg ${cost / max(n_prompts, 1):.4f}/prompt)")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main(
+    sample_n: int | None = DEFAULT_SAMPLE,
+    seed: int = DEFAULT_SEED,
+    strategy: str = DEFAULT_STRATEGY,
+    use_verifier: bool = True,
+):
+    global CLIENT
+    CLIENT = init_openai_client()
+
+    prompts_df = pd.read_csv(PROMPTS_CSV)
+    if sample_n and sample_n < len(prompts_df):
+        prompts_df = prompts_df.sample(n=sample_n, random_state=seed).reset_index(drop=True)
+
+    print(f"Running strategy='{strategy}' on {len(prompts_df)} prompts (seed={seed})...")
+
+    rows = []
+    for idx, row in prompts_df.iterrows():
+        uid = row["prompt_uid"]
+        text = row["prompt_text"]
+        print(f"\n[{idx + 1}/{len(prompts_df)}] {uid}: {text}")
+
+        # 1. Generalizable Wikidata SPARQL pool
+        sparql_pool = get_wikidata_candidates(text)
+        if sparql_pool:
+            print(f"  Wikidata after filtering: {len(sparql_pool)} candidates")
+
+        # 2. LLM pool (Self-Consistency or Multi-Angle)
+        if strategy == "self_consistency":
+            llm_pool = generate_self_consistency_llm(text, n_passes=3, min_votes=2)
+        else:
+            llm_pool = generate_multi_angle_llm(text)
+        print(f"  LLM ({strategy}) generated: {len(llm_pool)} candidates")
+
+        # 3. Merge and deduplicate
+        seen = {}
+        for ans in sparql_pool:
+            norm = normalize(ans)
+            if norm and norm not in seen:
+                seen[norm] = (ans, "wikidata")
+
+        for ans in llm_pool:
+            norm = normalize(ans)
+            if norm:
+                if norm in seen:
+                    seen[norm] = (seen[norm][0], "both")
+                else:
+                    seen[norm] = (ans, "llm")
+
+        print(f"  Merged unique before verification: {len(seen)}")
+
+        # 4. Confidence-Scored Validity Verification
+        if use_verifier and seen:
+            all_cands = [orig for orig, _ in seen.values()]
+            verified_set = verify_candidates_llm(text, all_cands, min_confidence=MIN_CONFIDENCE)
+            verified_norms = {normalize(c) for c in verified_set}
+            seen = {k: v for k, v in seen.items() if k in verified_norms}
+            print(f"  Kept after verification (score >= {MIN_CONFIDENCE}): {len(seen)}")
+
+        for orig_ans, source in seen.values():
+            rows.append({"prompt_uid": uid, "candidate": orig_ans, "source": source})
+
+    out_df = pd.DataFrame(rows)
+    out_df.to_csv(OUT_CSV, index=False)
+    print(f"\nSaved {len(out_df)} candidates to {OUT_CSV}")
+
+    print_evaluation(out_df, prompts_df)
+    print_cost_summary(len(prompts_df))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sample", type=int, default=DEFAULT_SAMPLE, help="Number of random prompts to test")
+    ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Random seed for sampling")
+    ap.add_argument("--strategy", choices=["self_consistency", "multi_angle"], default=DEFAULT_STRATEGY)
+    ap.add_argument("--no-verify", action="store_true", help="Skip the LLM validity verifier")
+    args, _ = ap.parse_known_args()
+    main(sample_n=args.sample, seed=args.seed, strategy=args.strategy, use_verifier=not args.no_verify)
