@@ -20,7 +20,7 @@ Workflow:
 
 Outputs:
   data/candidates.csv             prompt_uid, prompt_text, candidate, norm, source, llm_round
-  results/part1_coverage.csv      per-prompt recall / precision / krillion found
+  results/part1_coverage_<style>.csv  per-prompt recall / precision / krillion found
   (caches: data/llm_lists/, data/wd_cache/  -> reruns are free)
 """
 import argparse
@@ -110,34 +110,74 @@ def wikidata_candidates(template: str, params: str) -> list[str]:
 
 
 # ------------------------------------------------------------------ LLM list loop
+# Prompt styles you can compare with --style (recall vs the archive tells you which works best):
+#   basic    just the question
+#   expert   + a "trivia expert" system message and explicit rules
+#   fewshot  + expert, plus one worked example showing a common-to-obscure answer list
+#   subcats  + expert, but first asks for subgroups of the category, then answers per subgroup
+SYSTEM_EXPERT = (
+    "You are an expert trivia player with encyclopedic knowledge. When asked to name things, you "
+    "give real, specific, correctly spelled names (not descriptions or made-up names). Every answer "
+    "must satisfy every condition in the question. You know both the famous answers and the "
+    "obscure ones that few people would think of.")
+# A made-up example (NOT from the archive, so there is no test-set leakage).
+FEWSHOT = [
+    {"role": "user", "content": "Name a fruit that has a pit (stone).\nList 15 different valid "
+                                "answers, one per line, no numbering, no explanations."},
+    {"role": "assistant", "content": "Peach\nCherry\nPlum\nApricot\nMango\nOlive\nNectarine\n"
+                                     "Lychee\nDate\nDamson\nLoquat\nMirabelle\nJujube\n"
+                                     "Rambutan\nLongan"},
+]
+STYLES = ["basic", "expert", "fewshot", "subcats"]
+
+
 class ListLLM:
     """Small local Hugging Face chat model used to brainstorm answer lists."""
 
-    def __init__(self, model_name: str):
+    def __init__(self, model_name: str, style: str = "fewshot"):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
-        self.torch = torch
+        self.torch, self.style = torch, style
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.tok = AutoTokenizer.from_pretrained(model_name)
         dtype = torch.float16 if self.device == "cuda" else torch.float32
         self.model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=dtype)
         self.model.to(self.device).eval()
-        print(f"Loaded {model_name} on {self.device}")
+        print(f"Loaded {model_name} on {self.device} | prompt style: {style}")
 
-    def ask(self, prompt_text: str, exclude: list[str], n: int = 40, temperature: float = 0.7) -> list[str]:
-        msg = f"{prompt_text}\nList {n} different valid answers, one per line, no numbering, no explanations."
+    def _messages(self, user_msg: str) -> list[dict]:
+        msgs = []
+        if self.style != "basic":
+            msgs.append({"role": "system", "content": SYSTEM_EXPERT})
+        if self.style == "fewshot":
+            msgs += FEWSHOT
+        return msgs + [{"role": "user", "content": user_msg}]
+
+    def _generate(self, user_msg: str, temperature: float, max_new_tokens: int = 600) -> str:
+        enc = self.tok.apply_chat_template(self._messages(user_msg), add_generation_prompt=True,
+                                           return_tensors="pt", return_dict=True).to(self.device)
+        with self.torch.inference_mode():
+            out = self.model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=True,
+                                      temperature=temperature, top_p=0.95,
+                                      pad_token_id=self.tok.eos_token_id)
+        return self.tok.decode(out[0, enc["input_ids"].shape[1]:], skip_special_tokens=True)
+
+    def ask(self, prompt_text: str, exclude: list[str], n: int = 40, temperature: float = 0.7,
+            subgroup: str | None = None) -> list[str]:
+        msg = prompt_text
+        if subgroup:
+            msg += f"\nOnly give answers that are {subgroup}."
+        msg += f"\nList {n} different valid answers, one per line, no numbering, no explanations."
         if exclude:
             msg += ("\nDo NOT repeat any of these: " + ", ".join(exclude[-150:]) +
                     "\nGive less common answers that are still correct.")
-        enc = self.tok.apply_chat_template([{"role": "user", "content": msg}],
-                                           add_generation_prompt=True, return_tensors="pt",
-                                           return_dict=True).to(self.device)
-        with self.torch.inference_mode():
-            out = self.model.generate(**enc, max_new_tokens=600, do_sample=True,
-                                      temperature=temperature, top_p=0.95,
-                                      pad_token_id=self.tok.eos_token_id)
-        text = self.tok.decode(out[0, enc["input_ids"].shape[1]:], skip_special_tokens=True)
-        return parse_list(text)
+        return parse_list(self._generate(msg, temperature))
+
+    def subgroups(self, prompt_text: str, k: int = 10) -> list[str]:
+        msg = (f"Question: {prompt_text}\nBefore answering, break the possible answers into {k} "
+               f"distinct subgroups or kinds (for example, for 'Name an animal' you might say "
+               f"'birds', 'insects', 'deep-sea fish'). List the subgroups only, one per line.")
+        return parse_list(self._generate(msg, temperature=0.7, max_new_tokens=200))[:k]
 
 
 def parse_list(text: str) -> list[str]:
@@ -156,23 +196,40 @@ def parse_list(text: str) -> list[str]:
 
 
 def llm_candidates(llm: ListLLM, uid: str, prompt_text: str, max_rounds: int) -> dict:
-    """Ask repeatedly, excluding earlier answers. Returns {norm: (text, round)}. Cached."""
-    LLM_CACHE.mkdir(parents=True, exist_ok=True)
-    cache = LLM_CACHE / f"{uid}.json"
+    """Ask repeatedly, excluding earlier answers. Returns {norm: (text, round)}.
+    Cached per prompt style, so you can compare styles without rerunning."""
+    cache_dir = LLM_CACHE / llm.style
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache = cache_dir / f"{uid}.json"
     if cache.exists():
         return {k: tuple(v) for k, v in json.loads(cache.read_text(encoding="utf-8")).items()}
     found = {}
-    for r in range(1, max_rounds + 1):
+
+    def add(answers, r):
         new = 0
-        temp = min(0.7 + 0.1 * (r - 1), 1.1)        # more randomness in later rounds
-        for a in llm.ask(prompt_text, [v[0] for v in found.values()], temperature=temp):
+        for a in answers:
             k = normalize(a)
             if k and k not in found:
                 found[k] = (a, r)
                 new += 1
-        print(f"    round {r}: +{new} (total {len(found)})")
-        if new < 5:
-            break
+        return new
+
+    if llm.style == "subcats":
+        # round 1 = the plain question (gets the obvious answers), then one round per subgroup
+        new = add(llm.ask(prompt_text, []), 1)
+        print(f"    round 1: +{new} (total {len(found)})")
+        groups = llm.subgroups(prompt_text)
+        print(f"    subgroups: {groups}")
+        for r, g in enumerate(groups, 2):
+            new = add(llm.ask(prompt_text, [], n=20, temperature=0.8, subgroup=g), r)
+            print(f"    round {r} [{g}]: +{new} (total {len(found)})")
+    else:
+        for r in range(1, max_rounds + 1):
+            temp = min(0.7 + 0.1 * (r - 1), 1.1)        # more randomness in later rounds
+            new = add(llm.ask(prompt_text, [v[0] for v in found.values()], temperature=temp), r)
+            print(f"    round {r}: +{new} (total {len(found)})")
+            if new < 5:
+                break
     cache.write_text(json.dumps(found, ensure_ascii=False), encoding="utf-8")
     return found
 
@@ -281,12 +338,12 @@ def make_template():
     print("Templates:", ", ".join(TEMPLATES))
 
 
-def main(model_name, rounds, limit, use_llm, use_wd):
+def main(model_name, rounds, limit, use_llm, use_wd, style="fewshot"):
     types = pd.read_csv(TYPES_FILE, keep_default_na=False)
     if limit:
         types = types.head(limit)
     archive = load_archive()
-    llm = ListLLM(model_name) if use_llm else None
+    llm = ListLLM(model_name, style) if use_llm else None
 
     all_cands, report = [], []
     for i, row in enumerate(types.itertuples(), 1):
@@ -308,7 +365,7 @@ def main(model_name, rounds, limit, use_llm, use_wd):
         if len(arch):
             cov = coverage(cands, arch)
             report.append(dict(prompt_uid=row.prompt_uid, prompt_text=row.prompt_text,
-                               type=row.type, **cov))
+                               type=row.type, style=llm.style if llm else "none", **cov))
             print(f"    recall {cov['recall']:.2f} | precision {cov['precision']:.2f} | "
                   f"krillion found: {cov['krillion_found']}")
 
@@ -317,7 +374,8 @@ def main(model_name, rounds, limit, use_llm, use_wd):
     out[["prompt_uid", "prompt_text", "candidate", "norm", "source", "llm_round"]].to_csv(
         DATA / "candidates.csv", index=False)
     rep = pd.DataFrame(report)
-    rep.to_csv(RESULTS / "part1_coverage.csv", index=False)
+    style_tag = llm.style if llm else "nollm"
+    rep.to_csv(RESULTS / f"part1_coverage_{style_tag}.csv", index=False)
 
     if len(rep):
         cols = ["recall", "precision", "recall_plankton", "recall_rare", "recall_deepcut",
@@ -328,7 +386,7 @@ def main(model_name, rounds, limit, use_llm, use_wd):
         print(rep.groupby("type")[cols].mean().round(3).to_string())
         print(f"\nAnswers found by source: llm={rep['hits_from_llm'].sum()}, "
               f"wikidata={rep['hits_from_wikidata'].sum()}, both={rep['hits_from_both'].sum()}")
-    print(f"\nWrote data/candidates.csv ({len(out):,} rows) and results/part1_coverage.csv")
+    print(f"\nWrote data/candidates.csv ({len(out):,} rows) and results/part1_coverage_{style_tag}.csv")
 
 
 if __name__ == "__main__":
@@ -340,8 +398,10 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--no-llm", action="store_true", help="Wikidata only")
     ap.add_argument("--no-wikidata", action="store_true", help="LLM only")
+    ap.add_argument("--style", default="fewshot", choices=STYLES,
+                    help="LLM prompt style (see comments above ListLLM)")
     a = ap.parse_args()
     if a.make_template:
         make_template()
     else:
-        main(a.model, a.rounds, a.limit, not a.no_llm, not a.no_wikidata)
+        main(a.model, a.rounds, a.limit, not a.no_llm, not a.no_wikidata, a.style)
