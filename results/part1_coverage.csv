@@ -1,0 +1,3 @@
+prompt_uid,prompt_text,type,n_archive,n_generated,n_hit,recall,precision,recall_plankton,recall_schooler,recall_rare,recall_deepcut,recall_krillion,krillion_found,hits_from_llm,hits_from_wikidata,hits_from_both
+2026-11-16_p1,Name a country with the letter B in its name,open,47,23,21,0.44680851063829785,0.9130434782608695,0.6666666666666666,0.5833333333333334,0.38461538461538464,0.4,0.0,False,21,0,0
+2026-11-08_p7,Name a method of advertising,open,817,106,4,0.004895960832313341,0.03773584905660377,0.0,0.05714285714285714,0.010416666666666666,0.0,0.0,False,4,0,0

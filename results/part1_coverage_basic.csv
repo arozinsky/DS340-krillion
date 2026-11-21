@@ -1,0 +1,2 @@
+prompt_uid,prompt_text,type,style,n_archive,n_generated,n_hit,recall,precision,recall_plankton,recall_schooler,recall_rare,recall_deepcut,recall_krillion,krillion_found,hits_from_llm,hits_from_wikidata,hits_from_both
+2026-11-16_p1,Name a country with the letter B in its name,open,basic,47,25,25,0.5319148936170213,1.0,0.6666666666666666,0.3333333333333333,0.6153846153846154,0.6,0.0,False,25,0,0
