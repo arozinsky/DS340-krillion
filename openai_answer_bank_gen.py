@@ -212,25 +212,53 @@ def generate_for_prompt(prompt_text: str, prompt_type: str) -> dict[str, dict]:
                 pool[norm] = {"candidate": item, "generation_pass": pass_name}
 
     if prompt_type == "letter_constrained":
-        # Pass 1: Exhaustive recall of valid matches without voting bottleneck
-        sys_p1 = (
-            "List ALL well-known and moderately known strictly valid canonical answers that obey "
-            "every rule (including letter rules) in the trivia prompt. Check spelling carefully.\n"
-            + CANONICAL_RULES
+        # Step 1: Extract the unconstrained base category and check if it is small/finite
+        route_sys = (
+            "Strip any letter/spelling constraint from this trivia prompt to find the base category. "
+            "Determine if the ENTIRE unconstrained base category has roughly <= 250 total members "
+            "(e.g., countries, US states, chemical elements, months) or > 250 members (e.g., animals, foods, names).\n"
+            "Output ONLY: FINITE | <base category>   OR   BROAD | <base category>"
         )
-        raw_p1 = call_llm(sys_p1, f"Prompt: {prompt_text}", temperature=0.3, max_tokens=800)
-        add_batch(parse_lines(raw_p1), "letter_p1")
+        route_resp = call_llm(route_sys, f"Prompt: {prompt_text}", temperature=0.0, max_tokens=25)
+        is_finite = route_resp.upper().startswith("FINITE")
+        base_cat = route_resp.split("|", 1)[1].strip() if "|" in route_resp else ""
 
-        # Pass 2: Less-common valid matches (e.g., letter in middle/end or obscure entries)
-        existing_str = ", ".join(v["candidate"] for v in list(pool.values())[:30])
-        sys_p2 = (
-            "List up to 30 additional, less-obvious strictly valid canonical answers to the trivia prompt "
-            "that are NOT already listed below. Double-check every letter constraint.\n"
-            + CANONICAL_RULES
-        )
-        user_p2 = f"Prompt: {prompt_text}\nAlready listed (do not repeat): {existing_str}"
-        raw_p2 = call_llm(sys_p2, user_p2, temperature=0.65, max_tokens=700)
-        add_batch(parse_lines(raw_p2), "letter_p2")
+        if is_finite and base_cat:
+            # Generate the full unconstrained superset, then filter deterministically in Python
+            sys_sup1 = (
+                f"List up to 120 valid, canonical members of the category: '{base_cat}'. "
+                "Be as exhaustive as possible.\n" + CANONICAL_RULES
+            )
+            raw_sup1 = call_llm(sys_sup1, f"Category: {base_cat}", temperature=0.2, max_tokens=1200)
+            sup1_items = parse_lines(raw_sup1)
+            add_batch(sup1_items, "letter_superset_p1")
+
+            sys_sup2 = (
+                f"List any remaining valid, canonical members of '{base_cat}' NOT listed below.\n"
+                + CANONICAL_RULES
+            )
+            user_sup2 = f"Category: {base_cat}\nAlready listed: {', '.join(sup1_items[:100])}"
+            raw_sup2 = call_llm(sys_sup2, user_sup2, temperature=0.4, max_tokens=900)
+            add_batch(parse_lines(raw_sup2), "letter_superset_p2")
+        else:
+            # Broad category fallback: prompt with the letter rule + hard Python regex filter
+            sys_p1 = (
+                "List up to 35 well-known and moderately known strictly valid canonical answers that obey "
+                "every rule (including letter rules) in the trivia prompt. Check spelling carefully.\n"
+                + CANONICAL_RULES
+            )
+            raw_p1 = call_llm(sys_p1, f"Prompt: {prompt_text}", temperature=0.3, max_tokens=800)
+            add_batch(parse_lines(raw_p1), "letter_p1")
+
+            existing_str = ", ".join(v["candidate"] for v in list(pool.values())[:30])
+            sys_p2 = (
+                "List up to 30 additional, less-obvious strictly valid canonical answers to the trivia prompt "
+                "that are NOT already listed below. Double-check every letter constraint.\n"
+                + CANONICAL_RULES
+            )
+            user_p2 = f"Prompt: {prompt_text}\nAlready listed (do not repeat): {existing_str}"
+            raw_p2 = call_llm(sys_p2, user_p2, temperature=0.65, max_tokens=700)
+            add_batch(parse_lines(raw_p2), "letter_p2")
 
     elif prompt_type == "open_ended":
         # Pass 1: Standard canonical terms (temperature=0.25 to minimize paraphrase drift)

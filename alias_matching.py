@@ -80,19 +80,18 @@ def call_llm(system_msg: str, user_msg: str, max_tokens: int = 600, max_retries:
     return ""
 
 
-def get_fuzzy_shortlist(cand: str, bank_answers: list[str], limit: int = 7) -> list[str]:
-    """Pulls the top closest strings from a prompt's answer bank using RapidFuzz."""
+def get_fuzzy_shortlist(cand: str, bank_answers: list[str], limit: int = 5) -> list[str]:
     if not bank_answers:
         return []
-    # Combine WRatio (great for substring/full-name matches like Bilbo vs Bilbo Baggins)
-    # and token_sort_ratio (great for word-order variants)
-    top_w = process.extract(cand, bank_answers, scorer=fuzz.WRatio, limit=5)
-    top_t = process.extract(cand, bank_answers, scorer=fuzz.token_sort_ratio, limit=3)
+    cand_tokens = set(normalize(cand).split())
+    top_w = process.extract(cand, bank_answers, scorer=fuzz.WRatio, score_cutoff=65, limit=5)
+    top_t = process.extract(cand, bank_answers, scorer=fuzz.token_set_ratio, score_cutoff=75, limit=5)
 
-    seen = set()
-    shortlist = []
+    seen, shortlist = set(), []
     for match_str, score, _ in top_w + top_t:
-        if match_str not in seen and score >= 45:
+        match_tokens = set(normalize(match_str).split())
+        # Require either high overall similarity (>=80) or at least one shared word token
+        if match_str not in seen and (score >= 80 or bool(cand_tokens & match_tokens)):
             seen.add(match_str)
             shortlist.append(match_str)
     return shortlist[:limit]
