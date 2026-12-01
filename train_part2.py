@@ -86,6 +86,35 @@ def add_relative(df, f, cols):
     return f
 
 
+# ----------------------------------------------------------------------------- clue files
+SKIP_CLUE_COLS = {"prompt_uid", "norm", "candidate", "prompt_text", "prompt_type",
+                  "word_count", "char_len"}   # ids, text, or duplicates of our own features
+
+
+def prepare_clues(clues: pd.DataFrame) -> pd.DataFrame:
+    """Accepts either the spec format (prompt_uid, norm, numeric columns) or the raw output of
+    Cooper's generator (prompt_uid, candidate, generation_pass, pass_votes, verifier_score, ...).
+    Re-normalizes candidates with OUR normalize() so they match data/sampled.csv exactly, turns
+    text columns like generation_pass into 0/1 columns, and adds listed=1."""
+    from prepare_data import normalize
+    clues = clues.copy()
+    if "candidate" in clues.columns:
+        clues["norm"] = clues["candidate"].map(normalize)
+    clues["listed"] = 1
+    for c in list(clues.columns):
+        if c in SKIP_CLUE_COLS or pd.api.types.is_numeric_dtype(clues[c]):
+            continue
+        num = pd.to_numeric(clues[c], errors="coerce")
+        if num.notna().all():
+            clues[c] = num                                  # numbers stored as text
+        elif clues[c].nunique() <= 10:                      # e.g. generation_pass -> 0/1 columns
+            clues = pd.concat([clues, pd.get_dummies(clues[c], prefix=c, dtype=int)], axis=1)
+    keep = ["prompt_uid", "norm"] + [c for c in clues.columns if c not in SKIP_CLUE_COLS
+                                     and pd.api.types.is_numeric_dtype(clues[c])]
+    # one row per answer; if GPT listed it twice, keep the strongest evidence
+    return clues[keep].groupby(["prompt_uid", "norm"], as_index=False).max()
+
+
 # ----------------------------------------------------------------------------- helpers
 def softmax_by_group(scores, groups, T):
     s = pd.Series(scores / T, index=groups.index)
@@ -167,6 +196,7 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
         # External clue file (e.g. from Cooper's GPT generator): one row per (prompt_uid, norm)
         # plus any numeric columns. Answers the generator never listed get 0 (= "never said").
         clues = pd.read_csv(clues_path, keep_default_na=False)
+        clues = prepare_clues(clues)
         clue_cols = [c for c in clues.columns if c not in ("prompt_uid", "norm")
                      and pd.api.types.is_numeric_dtype(clues[c])]
         covered_prompts = set(clues["prompt_uid"])
