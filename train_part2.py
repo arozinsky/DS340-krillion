@@ -4,8 +4,8 @@ Step 3: train Part 2 — the tier classifier and the One-in-a-Krillion ranker.
 Reads   data/sampled.csv                 (prepare_data.py)
         data/llm_features.csv            (llm_features.py; optional — used if present)
 Writes  models/tier_clf.json, models/krillion_ranker.json, models/meta.json
-        results/test_predictions.csv     (top-10 candidates + probabilities per test prompt)
-        results/metrics.json
+        results/<split>_predictions_<tag>.csv  (top-10 candidates + probabilities per prompt)
+        results/metrics_<tag>.json, results/experiments.csv (one row per run)
 
 Model A  Tier classifier (XGBoost multiclass): plankton / schooler / rare / deepcut
 Model B  Krillion ranker (XGBoost rank:pairwise, grouped by prompt). Scores are turned into
@@ -15,8 +15,13 @@ Decision rules compared on test prompts:
          (1) top-ranked candidate, (2) max expected points, (3) random candidate,
          (4) random candidate the classifier calls Deep Cut.
 
-Usage:  python train_part2.py
+Usage:  python train_part2.py --no-llm --tag baseline         # reports on VALIDATION
+        python train_part2.py --no-llm --drop-group wordfreq --tag no_wordfreq
+        python train_part2.py --no-llm --class-weights none --tag w_none
+        python train_part2.py --no-llm --eval test --tag final  # final numbers only
         python train_part2.py --no-llm        # ignore llm_features.csv
+        python train_part2.py --covered-only  # only prompts that have LLM features
+        python train_part2.py --no-llm --clues data/gpt_clues.csv --covered-only   # Cooper's clues
 """
 import argparse
 import json
@@ -52,12 +57,15 @@ def basic_features(df: pd.DataFrame) -> pd.DataFrame:
     f["non_ascii"] = a.map(lambda s: sum(ord(c) > 127 for c in s) / max(len(s), 1))
     f["cap_ratio"] = a.map(lambda s: sum(w[:1].isupper() for w in s.split()) / max(len(s.split()), 1))
 
-    zf, zmin, zmean, zmax = [], [], [], []
+    zf, zmin, zmean, zmax, zfirst, zlast = [], [], [], [], [], []
     for s in a:
         zf.append(zipf_frequency(s, "en"))
         z = [zipf_frequency(t, "en") for t in tokenize(s, "en")] or [0.0]
         zmin.append(min(z)); zmean.append(float(np.mean(z))); zmax.append(max(z))
+        zfirst.append(z[0]); zlast.append(z[-1])
     f["zipf_full"], f["zipf_min"], f["zipf_mean"], f["zipf_max"] = zf, zmin, zmean, zmax
+    # last word is often the "head noun" (gibbon in Skywalker hoolock gibbon); first word the modifier
+    f["zipf_first"], f["zipf_last"] = zfirst, zlast
     # "fun name" signal: familiar words, unfamiliar combination (e.g. Skywalker hoolock gibbon)
     f["zipf_gap"] = f["zipf_max"] - f["zipf_full"]
 
@@ -100,15 +108,49 @@ def balanced_weights(y):
     return pd.Series(y).map(len(y) / (len(counts) * counts)).to_numpy()
 
 
+def class_weights(y, mode):
+    """balanced = rare tiers count as much as Deep Cut; sqrt = halfway; none = every row equal."""
+    if mode == "none":
+        return np.ones(len(y))
+    w = balanced_weights(y)
+    return np.sqrt(w) if mode == "sqrt" else w
+
+
+GROUPS = ["surface", "wordfreq", "prompt", "relative", "llm", "clues"]
+
+
+def group_of(col: str) -> str:
+    """Which feature group a column belongs to (used by --drop-group)."""
+    if re.search(r"_(pct|z)$", col):
+        return "relative"
+    if col.startswith("zipf_"):
+        return "wordfreq"
+    if col == "prompt_overlap":
+        return "prompt"
+    if col in LLM_COLS:
+        return "llm"
+    if col.startswith("clue_"):
+        return "clues"
+    return "surface"
+
+
 # ----------------------------------------------------------------------------- main
-def main(use_llm: bool, seed: int):
+def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str | None = None,
+         drop_groups=(), weight_mode: str = "balanced", eval_split: str = "val", tag: str = "run"):
     MODELS.mkdir(exist_ok=True); RESULTS.mkdir(exist_ok=True)
     df = pd.read_csv(DATA / "sampled.csv", keep_default_na=False)
+    if covered_only:
+        # Use only prompts that have LLM features, so runs with and without --no-llm
+        # are compared on exactly the same prompts.
+        src = clues_path or (DATA / "llm_features.csv")
+        covered = set(pd.read_csv(src, usecols=["prompt_uid"])["prompt_uid"])
+        df = df[df["prompt_uid"].isin(covered)]
+        print(f"--covered-only: keeping {df['prompt_uid'].nunique()} prompts covered by {src}")
     df = df.sort_values(["split", "prompt_uid"]).reset_index(drop=True)
 
     print("Computing basic features...")
     X = basic_features(df)
-    rel_cols = ["zipf_full", "zipf_min", "zipf_mean", "zipf_gap", "n_chars"]
+    rel_cols = ["zipf_full", "zipf_min", "zipf_mean", "zipf_gap", "zipf_last", "n_chars"]
 
     llm_path = DATA / "llm_features.csv"
     if use_llm and llm_path.exists():
@@ -121,8 +163,34 @@ def main(use_llm: bool, seed: int):
         rel_cols += ["lp_sum", "lp_mean", "pmi", "samp_partial"]
     else:
         print("No LLM features (run llm_features.py to add them).")
+    if clues_path:
+        # External clue file (e.g. from Cooper's GPT generator): one row per (prompt_uid, norm)
+        # plus any numeric columns. Answers the generator never listed get 0 (= "never said").
+        clues = pd.read_csv(clues_path, keep_default_na=False)
+        clue_cols = [c for c in clues.columns if c not in ("prompt_uid", "norm")
+                     and pd.api.types.is_numeric_dtype(clues[c])]
+        covered_prompts = set(clues["prompt_uid"])
+        m = df[["prompt_uid", "norm"]].merge(clues[["prompt_uid", "norm"] + clue_cols],
+                                             on=["prompt_uid", "norm"], how="left")
+        in_cov = df["prompt_uid"].isin(covered_prompts).to_numpy()
+        for c in clue_cols:
+            col = m[c].to_numpy(dtype=float, copy=True)
+            col[np.isnan(col) & in_cov] = 0.0       # prompt was run, answer never came up
+            X[f"clue_{c}"] = col                     # prompt never run -> stays NaN
+        print(f"Using clue file {clues_path}: columns {clue_cols}; "
+              f"{len(covered_prompts)} prompts covered; "
+              f"{(m[clue_cols[0]].notna()).mean():.0%} of rows matched an answer the generator listed")
+        rel_cols += [f"clue_{c}" for c in clue_cols]
     X = add_relative(df, X, rel_cols)
+    if drop_groups:
+        # dropping a group also drops its within-prompt (_pct/_z) versions
+        base = lambda c: group_of(re.sub(r"_(pct|z)$", "", c))
+        X = X[[c for c in X.columns if group_of(c) not in drop_groups and base(c) not in drop_groups]]
+        print(f"Dropped feature groups: {list(drop_groups)}")
     feat_names = list(X.columns)
+    print(f"{len(feat_names)} features | class weights: {weight_mode} | evaluating on: {eval_split.upper()}")
+    if eval_split == "test":
+        print("  (TEST set: use this only for your final numbers, not for choosing settings)")
 
     sp = {s: (df["split"] == s).to_numpy() for s in ["train", "val", "test"]}
     for s in sp:
@@ -132,12 +200,12 @@ def main(use_llm: bool, seed: int):
     print("\n=== Model A: tier classifier ===")
     nk = (df["tier"] != "krillion").to_numpy()
     y = df["tier"].map({t: i for i, t in enumerate(TIERS)})
-    tr, va, te = sp["train"] & nk, sp["val"] & nk, sp["test"] & nk
+    tr, va, te = sp["train"] & nk, sp["val"] & nk, sp[eval_split] & nk
     clf = XGBClassifier(n_estimators=1000, max_depth=6, learning_rate=0.05, subsample=0.8,
                         colsample_bytree=0.8, objective="multi:softprob", eval_metric="mlogloss",
                         early_stopping_rounds=50, random_state=seed, n_jobs=-1)
-    clf.fit(X[tr], y[tr], sample_weight=balanced_weights(y[tr]),
-            eval_set=[(X[va], y[va])], sample_weight_eval_set=[balanced_weights(y[va])],
+    clf.fit(X[tr], y[tr], sample_weight=class_weights(y[tr], weight_mode),
+            eval_set=[(X[va], y[va])], sample_weight_eval_set=[class_weights(y[va], weight_mode)],
             verbose=False)
     pred = clf.predict(X[te])
     print(classification_report(y[te], pred, labels=range(len(TIERS)), target_names=TIERS,
@@ -152,7 +220,8 @@ def main(use_llm: bool, seed: int):
     is_k = (df["tier"] == "krillion").astype(int).to_numpy()
     has_k = df.groupby("prompt_uid")["tier"].transform(lambda t: (t == "krillion").any()).to_numpy()
     qid = pd.factorize(df["prompt_uid"])[0]
-    rtr, rva, rte = sp["train"] & has_k, sp["val"] & has_k, sp["test"] & has_k
+    rtr, rva = sp["train"] & has_k, sp["val"] & has_k
+    rte = sp[eval_split] & has_k
     rk = XGBRanker(objective="rank:pairwise", n_estimators=1000, max_depth=6, learning_rate=0.05,
                    subsample=0.8, colsample_bytree=0.8, eval_metric="ndcg@10",
                    early_stopping_rounds=50, random_state=seed, n_jobs=-1)
@@ -164,7 +233,7 @@ def main(use_llm: bool, seed: int):
     T, nll = fit_temperature(scores[rva], g[rva], is_k[rva].astype(bool))
     print(f"Softmax temperature (fit on val): T={T:.3f}  val NLL={nll:.3f}")
     df["p_krillion"] = np.nan
-    for m in (rva, rte, rtr):
+    for m in (rtr, rva, sp["test"] & has_k):
         df.loc[m, "p_krillion"] = softmax_by_group(scores[m], g[m], T)
     for i, t in enumerate(TIERS):
         df[f"p_{t}"] = tier_proba[:, i]
@@ -172,7 +241,7 @@ def main(use_llm: bool, seed: int):
     base = sum(df[f"p_{t}"] * POINTS[t] for t in TIERS)
     df["exp_points"] = df["p_krillion"] * 100 + (1 - df["p_krillion"]) * base
 
-    # ---------------- evaluation on test prompts ----------------
+    # ---------------- evaluation on the chosen split ----------------
     rng = np.random.default_rng(seed)
     test = df[rte].copy()
     rows, preds = [], []
@@ -195,9 +264,9 @@ def main(use_llm: bool, seed: int):
             ["prompt_uid", "prompt_text", "rank", "answer", "tier", "score",
              "p_krillion", "exp_points"]])
     ev = pd.DataFrame(rows)
-    pd.concat(preds).to_csv(RESULTS / "test_predictions.csv", index=False)
+    pd.concat(preds).to_csv(RESULTS / f"{eval_split}_predictions_{tag}.csv", index=False)
 
-    print(f"\nTest prompts: {len(ev)}  (median candidates per prompt: {ev['n_candidates'].median():.0f})")
+    print(f"\n{eval_split.capitalize()} prompts: {len(ev)}  (median candidates per prompt: {ev['n_candidates'].median():.0f})")
     print("Hit rate for the true One-in-a-Krillion answer (model vs random):")
     for k in (1, 5, 10):
         print(f"  top-{k:<2}: {ev[f'top{k}'].mean():.3f}   random: {ev[f'rand_top{k}'].mean():.3f}")
@@ -226,15 +295,33 @@ def main(use_llm: bool, seed: int):
         **{f"krillion_top{k}": float(ev[f"top{k}"].mean()) for k in (1, 5, 10)},
         **{f"random_top{k}": float(ev[f"rand_top{k}"].mean()) for k in (1, 5, 10)},
         **{c: float(ev[c].mean()) for c in ev.columns if c.startswith("pts_")},
-        "temperature": float(T), "n_test_prompts": int(len(ev)),
+        "temperature": float(T), "n_eval_prompts": int(len(ev)),
     }
-    (RESULTS / "metrics.json").write_text(json.dumps(metrics, indent=2))
-    print("\nSaved models/ and results/.")
+    (RESULTS / f"metrics_{tag}.json").write_text(json.dumps(metrics, indent=2))
+    # one row per run -> results/experiments.csv is your results table
+    row = {"tag": tag, "eval_split": eval_split, "dropped": "+".join(drop_groups) or "-",
+           "class_weights": weight_mode, "llm": "lp_sum" in X, "clues": bool(clues_path),
+           "covered_only": covered_only, "n_features": len(feat_names),
+           "n_train_rows": int(tr.sum()), **{k: round(v, 4) for k, v in metrics.items()}}
+    log = RESULTS / "experiments.csv"
+    pd.DataFrame([row]).to_csv(log, mode="a", header=not log.exists(), index=False)
+    print(f"\nSaved models/ and results/ (this run logged as '{tag}' in results/experiments.csv).")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-llm", action="store_true")
     ap.add_argument("--seed", type=int, default=340)
+    ap.add_argument("--clues", default=None,
+                    help="CSV with prompt_uid, norm + numeric clue columns (e.g. data/gpt_clues.csv)")
+    ap.add_argument("--covered-only", action="store_true",
+                    help="only prompts that have LLM features (for fair with/without comparisons)")
+    ap.add_argument("--drop-group", action="append", default=[], choices=GROUPS,
+                    help="leave out a feature group (repeatable): " + ", ".join(GROUPS))
+    ap.add_argument("--class-weights", default="balanced", choices=["balanced", "sqrt", "none"])
+    ap.add_argument("--eval", default="val", choices=["val", "test"],
+                    help="split to report on; use test only for final numbers")
+    ap.add_argument("--tag", default="run", help="name for this run in results/experiments.csv")
     a = ap.parse_args()
-    main(not a.no_llm, a.seed)
+    main(not a.no_llm, a.seed, a.covered_only, a.clues,
+         tuple(a.drop_group), a.class_weights, a.eval, a.tag)
