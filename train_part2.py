@@ -7,15 +7,28 @@ Writes  models/tier_clf.json, models/krillion_ranker.json, models/meta.json
         results/<split>_predictions_<tag>.csv  (top-10 candidates + probabilities per prompt)
         results/metrics_<tag>.json, results/experiments.csv (one row per run)
 
-Model A  Tier classifier (XGBoost multiclass): plankton / schooler / rare / deepcut
-Model B  Krillion ranker (XGBoost rank:pairwise, grouped by prompt). Scores are turned into
+Model A  Tier classifier: plankton / schooler / rare / deepcut.
+         --tier-model multiclass (default): one XGBoost model, tiers treated as separate labels.
+         --tier-model ordinal: tiers treated as ORDERED (Frank & Hall): three yes/no XGBoost
+           models answer "is it above Plankton?", "above Schooler?", "above Rare?", and their
+           answers are combined into a probability for each tier.
+         Ordered metrics are always reported: within-one-tier accuracy, mean tier error,
+         mean point error, and "big misses" (off by 2+ tiers).
+Model B  Krillion ranker (XGBoost ranking, grouped by prompt). Scores are turned into
          probabilities with a softmax over each prompt's candidates; the softmax temperature
          is fit on the validation set so the probabilities are calibrated.
+         --rank-labels graded (default): every answer gets a relevance by tier (Plankton 0,
+           Schooler 1, Rare 2, Deep Cut 3, One in a Krillion 5), so every pair of answers
+           teaches the ranker something. --rank-labels binary: only the winner counts (old).
+         --rank-objective pairwise (default) | ndcg.
+         --ensemble N: train N rankers with different seeds and average their scores.
 Decision rules compared on test prompts:
          (1) top-ranked candidate, (2) max expected points, (3) random candidate,
          (4) random candidate the classifier calls Deep Cut.
 
 Usage:  python train_part2.py --no-llm --tag baseline         # reports on VALIDATION
+        python train_part2.py --no-llm --rank-labels binary --tier-model multiclass --ensemble 1  # old setup
+        python train_part2.py --no-llm --ensemble 5 --tier-model ordinal --tag new
         python train_part2.py --no-llm --drop-group wordfreq --tag no_wordfreq
         python train_part2.py --no-llm --class-weights none --tag w_none
         python train_part2.py --no-llm --eval test --tag final  # final numbers only
@@ -37,6 +50,8 @@ from xgboost import XGBClassifier, XGBRanker
 DATA, MODELS, RESULTS = Path("data"), Path("models"), Path("results")
 TIERS = ["plankton", "schooler", "rare", "deepcut"]          # classifier classes
 POINTS = {"plankton": 10, "schooler": 30, "rare": 60, "deepcut": 85, "krillion": 100}
+# ranker relevance for --rank-labels graded; the winner gets a clear gap above Deep Cut
+RANK_RELEVANCE = {"plankton": 0, "schooler": 1, "rare": 2, "deepcut": 3, "krillion": 5}
 LLM_COLS = ["lp_sum", "lp_mean", "lp_uncond_sum", "pmi", "n_tok",
             "samp_freq", "samp_partial", "clever_freq", "clever_partial"]
 STOP = {"name", "a", "an", "the", "of", "or", "and", "in", "that", "is", "with", "like",
@@ -88,7 +103,11 @@ def add_relative(df, f, cols):
 
 # ----------------------------------------------------------------------------- clue files
 SKIP_CLUE_COLS = {"prompt_uid", "norm", "candidate", "prompt_text", "prompt_type",
-                  "word_count", "char_len"}   # ids, text, or duplicates of our own features
+                  "word_count", "char_len",            # ids, text, or duplicates of our features
+                  # answers from the archive itself (alias_matching.py output) -> would leak the
+                  # real tier into the features, so they are never used as clues:
+                  "matched_bank_answer", "true_tier", "true_score", "is_exact_match",
+                  "is_alias_match", "is_playable", "passed_verifier"}
 
 
 def prepare_clues(clues: pd.DataFrame) -> pd.DataFrame:
@@ -99,7 +118,13 @@ def prepare_clues(clues: pd.DataFrame) -> pd.DataFrame:
     from prepare_data import normalize
     clues = clues.copy()
     if "candidate" in clues.columns:
-        clues["norm"] = clues["candidate"].map(normalize)
+        name = clues["candidate"].astype(str)
+        if "matched_bank_answer" in clues.columns:
+            # alias_matching.py found the archive spelling (e.g. "Bilbo Baggins" -> "Bilbo"):
+            # use it only to line the clue up with the right archive answer
+            mb = clues["matched_bank_answer"].astype(str)
+            name = mb.where((mb != "") & (mb.str.lower() != "nan"), name)
+        clues["norm"] = name.map(normalize)
     clues["listed"] = 1
     for c in list(clues.columns):
         if c in SKIP_CLUE_COLS or pd.api.types.is_numeric_dtype(clues[c]):
@@ -145,6 +170,64 @@ def class_weights(y, mode):
     return np.sqrt(w) if mode == "sqrt" else w
 
 
+class OrdinalTierModel:
+    """Tiers are ordered (Plankton < Schooler < Rare < Deep Cut). Instead of one 4-way model,
+    train K-1 = 3 yes/no models: P(tier > Plankton), P(tier > Schooler), P(tier > Rare).
+    Then P(Plankton) = 1 - P(>P), P(Schooler) = P(>P) - P(>S), P(Rare) = P(>S) - P(>R),
+    P(Deep Cut) = P(>R). (Frank & Hall, 2001.) Mistakes between neighbouring tiers become
+    'smaller' than mistakes that jump several tiers."""
+
+    def __init__(self, n_classes, **xgb_params):
+        self.n_classes = n_classes
+        self.models = [XGBClassifier(objective="binary:logistic", eval_metric="logloss",
+                                     **xgb_params) for _ in range(n_classes - 1)]
+
+    def fit(self, X, y, sample_weight=None, eval_set=None, sample_weight_eval_set=None, verbose=False):
+        y = np.asarray(y)
+        Xv, yv = eval_set[0]
+        yv = np.asarray(yv)
+        for k, m in enumerate(self.models):
+            m.fit(X, (y > k).astype(int), sample_weight=sample_weight,
+                  eval_set=[(Xv, (yv > k).astype(int))],
+                  sample_weight_eval_set=sample_weight_eval_set, verbose=verbose)
+        return self
+
+    def predict_proba(self, X):
+        above = np.column_stack([m.predict_proba(X)[:, 1] for m in self.models])
+        above = np.minimum.accumulate(above, axis=1)          # keep P(>k) non-increasing in k
+        ones, zeros = np.ones((len(above), 1)), np.zeros((len(above), 1))
+        cum = np.hstack([ones, above, zeros])                  # P(>-1)=1 ... P(>last)=0
+        p = np.clip(cum[:, :-1] - cum[:, 1:], 0, None)
+        return p / p.sum(axis=1, keepdims=True)
+
+    def predict(self, X):
+        return self.predict_proba(X).argmax(axis=1)
+
+    @property
+    def feature_importances_(self):
+        return np.mean([m.feature_importances_ for m in self.models], axis=0)
+
+    def save_model(self, path):
+        path = Path(path)
+        for k, m in enumerate(self.models):
+            m.save_model(path.with_name(f"{path.stem}_above{k}{path.suffix}"))
+
+
+def ordered_metrics(y_true, y_pred, proba):
+    """Metrics that respect the tier order (a Plankton called Deep Cut is worse than a Rare
+    called Deep Cut)."""
+    y_true, y_pred = np.asarray(y_true).astype(int), np.asarray(y_pred).astype(int)
+    pts = np.array([POINTS[t] for t in TIERS])
+    gap = np.abs(y_true - y_pred)
+    return {
+        "tier_within_one": float((gap <= 1).mean()),
+        "tier_mean_error": float(gap.mean()),
+        "tier_point_error": float(np.abs(pts[y_true] - pts[y_pred]).mean()),
+        "tier_exp_point_error": float(np.abs(proba @ pts - pts[y_true]).mean()),
+        "tier_big_misses": float((gap >= 2).mean()),
+    }
+
+
 GROUPS = ["surface", "wordfreq", "prompt", "relative", "llm", "clues"]
 
 
@@ -165,7 +248,9 @@ def group_of(col: str) -> str:
 
 # ----------------------------------------------------------------------------- main
 def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str | None = None,
-         drop_groups=(), weight_mode: str = "balanced", eval_split: str = "val", tag: str = "run"):
+         drop_groups=(), weight_mode: str = "balanced", eval_split: str = "val", tag: str = "run",
+         tier_model: str = "multiclass", rank_labels: str = "graded",
+         rank_objective: str = "pairwise", ensemble: int = 1):
     MODELS.mkdir(exist_ok=True); RESULTS.mkdir(exist_ok=True)
     df = pd.read_csv(DATA / "sampled.csv", keep_default_na=False)
     if covered_only:
@@ -219,6 +304,8 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
         print(f"Dropped feature groups: {list(drop_groups)}")
     feat_names = list(X.columns)
     print(f"{len(feat_names)} features | class weights: {weight_mode} | evaluating on: {eval_split.upper()}")
+    print(f"Model A: {tier_model} | Model B: {rank_labels} labels, rank:{rank_objective}, "
+          f"ensemble of {ensemble}")
     if eval_split == "test":
         print("  (TEST set: use this only for your final numbers, not for choosing settings)")
 
@@ -231,19 +318,30 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     nk = (df["tier"] != "krillion").to_numpy()
     y = df["tier"].map({t: i for i, t in enumerate(TIERS)})
     tr, va, te = sp["train"] & nk, sp["val"] & nk, sp[eval_split] & nk
-    clf = XGBClassifier(n_estimators=1000, max_depth=6, learning_rate=0.05, subsample=0.8,
-                        colsample_bytree=0.8, objective="multi:softprob", eval_metric="mlogloss",
-                        early_stopping_rounds=50, random_state=seed, n_jobs=-1)
+    xgb_common = dict(n_estimators=1000, max_depth=6, learning_rate=0.05, subsample=0.8,
+                      colsample_bytree=0.8, early_stopping_rounds=50, n_jobs=-1)
+    if tier_model == "ordinal":
+        clf = OrdinalTierModel(len(TIERS), random_state=seed, **xgb_common)
+    else:
+        clf = XGBClassifier(objective="multi:softprob", eval_metric="mlogloss",
+                            random_state=seed, **xgb_common)
     clf.fit(X[tr], y[tr], sample_weight=class_weights(y[tr], weight_mode),
             eval_set=[(X[va], y[va])], sample_weight_eval_set=[class_weights(y[va], weight_mode)],
             verbose=False)
-    pred = clf.predict(X[te])
+    pred = np.asarray(clf.predict(X[te]))
+    tier_proba = clf.predict_proba(X)  # for every row (incl. krillion rows) -> expected points
     print(classification_report(y[te], pred, labels=range(len(TIERS)), target_names=TIERS,
                                 digits=3, zero_division=0))
     cm = confusion_matrix(y[te], pred, labels=range(len(TIERS)))
+    cm_df = pd.DataFrame(cm, index=[f"true_{t}" for t in TIERS], columns=[f"pred_{t}" for t in TIERS])
     print("Confusion matrix (rows = true, cols = predicted):\n" +
           pd.DataFrame(cm, index=TIERS, columns=TIERS).to_string())
-    tier_proba = clf.predict_proba(X)  # for every row (incl. krillion rows) -> expected points
+    cm_df.to_csv(RESULTS / f"confusion_{tag}.csv")
+    om = ordered_metrics(y[te], pred, tier_proba[te])
+    print(f"Ordered view: within one tier {om['tier_within_one']:.1%} | mean tier error "
+          f"{om['tier_mean_error']:.2f} | mean point error {om['tier_point_error']:.1f} pts | "
+          f"expected-point error {om['tier_exp_point_error']:.1f} pts | off by 2+ tiers "
+          f"{om['tier_big_misses']:.1%}")
 
     # ---------------- Model B: krillion ranker ----------------
     print("\n=== Model B: One-in-a-Krillion ranker ===")
@@ -252,12 +350,25 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     qid = pd.factorize(df["prompt_uid"])[0]
     rtr, rva = sp["train"] & has_k, sp["val"] & has_k
     rte = sp[eval_split] & has_k
-    rk = XGBRanker(objective="rank:pairwise", n_estimators=1000, max_depth=6, learning_rate=0.05,
-                   subsample=0.8, colsample_bytree=0.8, eval_metric="ndcg@10",
-                   early_stopping_rounds=50, random_state=seed, n_jobs=-1)
-    rk.fit(X[rtr], is_k[rtr], qid=qid[rtr],
-           eval_set=[(X[rva], is_k[rva])], eval_qid=[qid[rva]], verbose=False)
-    scores = rk.predict(X)
+    if rank_labels == "graded":
+        rel = df["tier"].map(RANK_RELEVANCE).fillna(0).astype(int).to_numpy()
+    else:
+        rel = is_k
+    rankers, all_scores = [], []
+    for i in range(ensemble):
+        rk = XGBRanker(objective=f"rank:{rank_objective}", n_estimators=1000, max_depth=6,
+                       learning_rate=0.05, subsample=0.8, colsample_bytree=0.8,
+                       eval_metric="ndcg@10", early_stopping_rounds=50,
+                       random_state=seed + 1000 * i, n_jobs=-1)
+        rk.fit(X[rtr], rel[rtr], qid=qid[rtr],
+               eval_set=[(X[rva], rel[rva])], eval_qid=[qid[rva]], verbose=False)
+        s_i = rk.predict(X)
+        # put every ranker on the same scale before averaging, so none dominates
+        all_scores.append((s_i - s_i.mean()) / (s_i.std() + 1e-9))
+        rankers.append(rk)
+    scores = np.mean(all_scores, axis=0)
+    if ensemble > 1:
+        print(f"Averaged {ensemble} rankers (seeds {seed}, {seed + 1000}, ...)")
 
     g = df["prompt_uid"]
     T, nll = fit_temperature(scores[rva], g[rva], is_k[rva].astype(bool))
@@ -311,17 +422,22 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
           "\nfull list. Rerun prepare_data.py with a larger --deepcuts to test a harder setting.")
 
     # ---------------- importances + save ----------------
-    for name, model in [("tier classifier", clf), ("ranker", rk)]:
-        imp = pd.Series(model.feature_importances_, index=feat_names).sort_values(ascending=False)
+    rank_imp = np.mean([r.feature_importances_ for r in rankers], axis=0)
+    for name, values in [("tier classifier", clf.feature_importances_), ("ranker", rank_imp)]:
+        imp = pd.Series(values, index=feat_names).sort_values(ascending=False)
         print(f"\nTop features ({name}):\n" + imp.head(12).round(3).to_string())
 
     clf.save_model(MODELS / "tier_clf.json")
-    rk.save_model(MODELS / "krillion_ranker.json")
+    for i, r in enumerate(rankers):
+        r.save_model(MODELS / (f"krillion_ranker_{i}.json" if ensemble > 1 else "krillion_ranker.json"))
     (MODELS / "meta.json").write_text(json.dumps(
-        {"features": feat_names, "tiers": TIERS, "temperature": T, "use_llm": "lp_sum" in X}, indent=2))
+        {"features": feat_names, "tiers": TIERS, "temperature": T, "use_llm": "lp_sum" in X,
+         "tier_model": tier_model, "rank_labels": rank_labels, "rank_objective": rank_objective,
+         "ensemble": ensemble}, indent=2))
     metrics = {
         "tier_macro_f1": float(f1_score(y[te], pred, average="macro")),
         "tier_accuracy": float((pred == y[te]).mean()),
+        **om,
         **{f"krillion_top{k}": float(ev[f"top{k}"].mean()) for k in (1, 5, 10)},
         **{f"random_top{k}": float(ev[f"rand_top{k}"].mean()) for k in (1, 5, 10)},
         **{c: float(ev[c].mean()) for c in ev.columns if c.startswith("pts_")},
@@ -332,9 +448,14 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     row = {"tag": tag, "eval_split": eval_split, "dropped": "+".join(drop_groups) or "-",
            "class_weights": weight_mode, "llm": "lp_sum" in X, "clues": bool(clues_path),
            "covered_only": covered_only, "n_features": len(feat_names),
+           "tier_model": tier_model, "rank_labels": rank_labels,
+           "rank_objective": rank_objective, "ensemble": ensemble,
            "n_train_rows": int(tr.sum()), **{k: round(v, 4) for k, v in metrics.items()}}
     log = RESULTS / "experiments.csv"
-    pd.DataFrame([row]).to_csv(log, mode="a", header=not log.exists(), index=False)
+    new = pd.DataFrame([row])
+    if log.exists():   # re-write so new columns line up with older runs (blank for old rows)
+        new = pd.concat([pd.read_csv(log), new], ignore_index=True)
+    new.to_csv(log, index=False)
     print(f"\nSaved models/ and results/ (this run logged as '{tag}' in results/experiments.csv).")
 
 
@@ -352,6 +473,13 @@ if __name__ == "__main__":
     ap.add_argument("--eval", default="val", choices=["val", "test"],
                     help="split to report on; use test only for final numbers")
     ap.add_argument("--tag", default="run", help="name for this run in results/experiments.csv")
+    ap.add_argument("--tier-model", default="multiclass", choices=["multiclass", "ordinal"],
+                    help="Model A: separate labels (multiclass) or ordered tiers (ordinal)")
+    ap.add_argument("--rank-labels", default="graded", choices=["graded", "binary"],
+                    help="Model B: graded relevance by tier, or winner-only (old behaviour)")
+    ap.add_argument("--rank-objective", default="pairwise", choices=["pairwise", "ndcg"])
+    ap.add_argument("--ensemble", type=int, default=1, help="Model B: number of rankers to average")
     a = ap.parse_args()
     main(not a.no_llm, a.seed, a.covered_only, a.clues,
-         tuple(a.drop_group), a.class_weights, a.eval, a.tag)
+         tuple(a.drop_group), a.class_weights, a.eval, a.tag,
+         a.tier_model, a.rank_labels, a.rank_objective, a.ensemble)
