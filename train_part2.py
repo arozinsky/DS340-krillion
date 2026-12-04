@@ -363,8 +363,9 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
         rk.fit(X[rtr], rel[rtr], qid=qid[rtr],
                eval_set=[(X[rva], rel[rva])], eval_qid=[qid[rva]], verbose=False)
         s_i = rk.predict(X)
-        # put every ranker on the same scale before averaging, so none dominates
-        all_scores.append((s_i - s_i.mean()) / (s_i.std() + 1e-9))
+        # rank each answer within its own question (1.0 = best in that question), so every
+        # ranker gets an equal vote no matter how spread out its raw scores are
+        all_scores.append(pd.Series(s_i).groupby(df["prompt_uid"].to_numpy()).rank(pct=True).to_numpy())
         rankers.append(rk)
     scores = np.mean(all_scores, axis=0)
     if ensemble > 1:
