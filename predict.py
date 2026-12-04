@@ -115,7 +115,12 @@ def score_candidates(df, X, meta, clf, rankers):
         out[f"p_{t}"] = proba[:, i]
     out["p_krillion"] = p_k
     out["exp_points"] = p_k * 100 + (1 - p_k) * (proba @ PTS)
-    out = out.sort_values("p_krillion", ascending=False).reset_index(drop=True)
+    # Order: One-in-a-Krillion chance first (as shown, 3 decimals); answers tied on that are
+    # ordered by expected points. Most answers have a chance that rounds to 0.000, so below the
+    # top few the list is effectively sorted by expected points.
+    out["_p_shown"] = out["p_krillion"].round(3)
+    out = out.sort_values(["_p_shown", "exp_points"], ascending=False).drop(columns="_p_shown")
+    out = out.reset_index(drop=True)
     out.insert(0, "rank", range(1, len(out) + 1))
     return out
 
@@ -163,13 +168,11 @@ def run_live(prompt_text: str, top: int, save: bool):
     out = score_candidates(df, X, meta, clf, rankers)
 
     print(f"\n{prompt_text}   ({time.time() - t0:.0f}s)")
+    print("(sorted by One in a Krillion chance; ties broken by expected points)")
     show = out.head(top)[["rank", "answer", "predicted_tier", "p_krillion", "exp_points"]]
     print(show.to_string(index=False, formatters={"p_krillion": "{:.3f}".format,
                                                    "exp_points": "{:.1f}".format}))
     print(f"\nPlay: {out.loc[0, 'answer']}")
-    best_ep = out.loc[out["exp_points"].idxmax(), "answer"]
-    if best_ep != out.loc[0, "answer"]:
-        print(f"(Highest expected points instead: {best_ep})")
     if save:
         RESULTS.mkdir(exist_ok=True)
         path = RESULTS / f"live_{re.sub(r'[^a-z0-9]+', '_', prompt_text.lower())[:50]}.csv"
