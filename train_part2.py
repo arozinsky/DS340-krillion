@@ -14,6 +14,10 @@ Model A  Tier classifier: plankton / schooler / rare / deepcut.
            answers are combined into a probability for each tier.
          Ordered metrics are always reported: within-one-tier accuracy, mean tier error,
          mean point error, and "big misses" (off by 2+ tiers).
+         --tune-deepcut: before picking the most likely tier, multiply the Deep Cut
+           probability by a factor w (0.5-3.0), choosing w on the VALIDATION set to give the
+           best macro-F1. w > 1 means "call Deep Cut more readily". Only the tier labels
+           change; the probabilities, expected points and the ranker are not affected.
 Model B  Krillion ranker (XGBoost ranking, grouped by prompt). Scores are turned into
          probabilities with a softmax over each prompt's candidates; the softmax temperature
          is fit on the validation set so the probabilities are calibrated.
@@ -29,6 +33,7 @@ Decision rules compared on test prompts:
 Usage:  python train_part2.py --no-llm --tag baseline         # reports on VALIDATION
         python train_part2.py --no-llm --rank-labels binary --tier-model multiclass --ensemble 1  # old setup
         python train_part2.py --no-llm --ensemble 5 --tier-model ordinal --tag new
+        python train_part2.py --no-llm --tier-model ordinal --tune-deepcut --tag dc
         python train_part2.py --no-llm --drop-group wordfreq --tag no_wordfreq
         python train_part2.py --no-llm --class-weights none --tag w_none
         python train_part2.py --no-llm --eval test --tag final  # final numbers only
@@ -250,7 +255,7 @@ def group_of(col: str) -> str:
 def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str | None = None,
          drop_groups=(), weight_mode: str = "balanced", eval_split: str = "val", tag: str = "run",
          tier_model: str = "multiclass", rank_labels: str = "graded",
-         rank_objective: str = "pairwise", ensemble: int = 1):
+         rank_objective: str = "pairwise", ensemble: int = 1, tune_deepcut: bool = False):
     MODELS.mkdir(exist_ok=True); RESULTS.mkdir(exist_ok=True)
     df = pd.read_csv(DATA / "sampled.csv", keep_default_na=False)
     if covered_only:
@@ -328,8 +333,37 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     clf.fit(X[tr], y[tr], sample_weight=class_weights(y[tr], weight_mode),
             eval_set=[(X[va], y[va])], sample_weight_eval_set=[class_weights(y[va], weight_mode)],
             verbose=False)
-    pred = np.asarray(clf.predict(X[te]))
     tier_proba = clf.predict_proba(X)  # for every row (incl. krillion rows) -> expected points
+    DC = TIERS.index("deepcut")
+
+    def labels_from(proba, w):
+        """Most likely tier after multiplying the Deep Cut probability by w (w=1: unchanged)."""
+        p = proba.copy()
+        p[:, DC] *= w
+        return p.argmax(axis=1)
+
+    dc_weight = 1.0
+    if tune_deepcut:
+        # choose w on VALIDATION only, then apply it unchanged to the evaluation split
+        yv, pv = y[va].astype(int).to_numpy(), tier_proba[va]
+        grid = np.round(np.arange(0.5, 3.0001, 0.1), 2)
+        tune = []
+        for w in grid:
+            pr = labels_from(pv, w)
+            tune.append(dict(w=w, macro_f1=f1_score(yv, pr, average="macro"),
+                             deepcut_recall=float((pr[yv == DC] == DC).mean()),
+                             deepcut_precision=float((yv[pr == DC] == DC).mean()) if (pr == DC).any() else 0.0,
+                             rare_recall=float((pr[yv == TIERS.index("rare")] == TIERS.index("rare")).mean())))
+        tune = pd.DataFrame(tune)
+        dc_weight = float(tune.loc[tune["macro_f1"].idxmax(), "w"])
+        tune.to_csv(RESULTS / f"deepcut_tuning_{tag}.csv", index=False)
+        shown = tune[np.isclose(tune["w"] % 0.5, 0) | np.isclose(tune["w"], dc_weight)]
+        print("Deep Cut cutoff tuning on VALIDATION (w = multiplier on P(Deep Cut)):")
+        print(shown.round(3).to_string(index=False))
+        print(f"-> chosen w = {dc_weight:g}  (full table: results/deepcut_tuning_{tag}.csv)")
+        if eval_split == "val":
+            print("  note: w was chosen on these same validation questions, so this score is a bit optimistic")
+    pred = labels_from(tier_proba[te], dc_weight)
     print(classification_report(y[te], pred, labels=range(len(TIERS)), target_names=TIERS,
                                 digits=3, zero_division=0))
     cm = confusion_matrix(y[te], pred, labels=range(len(TIERS)))
@@ -391,7 +425,7 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
         gt = gt.sort_values("p_krillion", ascending=False).reset_index(drop=True)
         rank = int(gt.index[gt["tier"] == "krillion"][0]) + 1
         n = len(gt)
-        deep_pred = gt[gt[[f"p_{t}" for t in TIERS]].to_numpy().argmax(1) == TIERS.index("deepcut")]
+        deep_pred = gt[labels_from(gt[[f"p_{t}" for t in TIERS]].to_numpy(), dc_weight) == DC]
         rows.append(dict(
             prompt_uid=uid, n_candidates=n, true_rank=rank,
             p_true=float(gt.loc[rank - 1, "p_krillion"]),
@@ -434,10 +468,12 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     (MODELS / "meta.json").write_text(json.dumps(
         {"features": feat_names, "tiers": TIERS, "temperature": T, "use_llm": "lp_sum" in X,
          "tier_model": tier_model, "rank_labels": rank_labels, "rank_objective": rank_objective,
-         "ensemble": ensemble}, indent=2))
+         "ensemble": ensemble, "deepcut_weight": dc_weight}, indent=2))
     metrics = {
         "tier_macro_f1": float(f1_score(y[te], pred, average="macro")),
         "tier_accuracy": float((pred == y[te]).mean()),
+        "deepcut_weight": dc_weight,
+        "deepcut_recall": float((pred[np.asarray(y[te]).astype(int) == DC] == DC).mean()),
         **om,
         **{f"krillion_top{k}": float(ev[f"top{k}"].mean()) for k in (1, 5, 10)},
         **{f"random_top{k}": float(ev[f"rand_top{k}"].mean()) for k in (1, 5, 10)},
@@ -450,7 +486,7 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
            "class_weights": weight_mode, "llm": "lp_sum" in X, "clues": bool(clues_path),
            "covered_only": covered_only, "n_features": len(feat_names),
            "tier_model": tier_model, "rank_labels": rank_labels,
-           "rank_objective": rank_objective, "ensemble": ensemble,
+           "rank_objective": rank_objective, "ensemble": ensemble, "tune_deepcut": tune_deepcut,
            "n_train_rows": int(tr.sum()), **{k: round(v, 4) for k, v in metrics.items()}}
     log = RESULTS / "experiments.csv"
     new = pd.DataFrame([row])
@@ -480,7 +516,9 @@ if __name__ == "__main__":
                     help="Model B: graded relevance by tier, or winner-only (old behaviour)")
     ap.add_argument("--rank-objective", default="pairwise", choices=["pairwise", "ndcg"])
     ap.add_argument("--ensemble", type=int, default=1, help="Model B: number of rankers to average")
+    ap.add_argument("--tune-deepcut", action="store_true",
+                    help="Model A: choose the Deep Cut cutoff on validation (more Deep Cuts caught)")
     a = ap.parse_args()
     main(not a.no_llm, a.seed, a.covered_only, a.clues,
          tuple(a.drop_group), a.class_weights, a.eval, a.tag,
-         a.tier_model, a.rank_labels, a.rank_objective, a.ensemble)
+         a.tier_model, a.rank_labels, a.rank_objective, a.ensemble, a.tune_deepcut)
