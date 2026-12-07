@@ -9,8 +9,14 @@ Why downsample: ~97% of answers are Deep Cut. We keep EVERY non-Deep-Cut answer
 of Deep Cuts per prompt. `weight` records how many real Deep Cuts each sampled
 row stands for, in case you want true-distribution metrics later.
 
-Usage:  python prepare_data.py                    # 50 Deep Cuts per prompt
+Usage:  python prepare_data.py                    # 50 Deep Cuts per prompt, split by date
         python prepare_data.py --deepcuts 100
+        python prepare_data.py --random-split 1    # split whole DAYS at random (seed 1)
+
+--random-split N shuffles the dive days with seed N before cutting 70/15/15, so train, val and
+test each mix old and new questions. Whole days stay together (a day's questions never span two
+sets). The Deep Cut sample is the same either way; only the split column changes. Run
+`python prepare_data.py` with no flag to go back to the date split.
 """
 import argparse
 import re
@@ -44,7 +50,7 @@ def is_junk(ans: str) -> bool:
     return ok / len(a) < 0.85
 
 
-def main(n_deepcuts: int, val_frac: float, test_frac: float, seed: int):
+def main(n_deepcuts: int, val_frac: float, test_frac: float, seed: int, random_split=None):
     prompts = pd.read_csv(DATA / "prompts.csv")
     answers = pd.read_csv(DATA / "answers.csv", keep_default_na=False)
     print(f"Loaded {len(prompts)} prompts, {len(answers):,} answers")
@@ -61,8 +67,13 @@ def main(n_deepcuts: int, val_frac: float, test_frac: float, seed: int):
     # Too Clever is ~0-1 answers per prompt: fold it into Plankton.
     answers["tier"] = answers["tier"].replace({"tooclever": "plankton"})
 
-    # --- split by date (never split a prompt across sets) ------------------
+    # --- split by date, or by randomly shuffled days (never split a day across sets)
     dates = sorted(prompts["date"].unique())
+    if random_split is not None:
+        dates = list(np.random.default_rng(random_split).permutation(dates))
+        print(f"Random split of days (seed {random_split})")
+    else:
+        print("Date split: oldest days train, newest days test")
     n = len(dates)
     n_test, n_val = max(1, round(n * test_frac)), max(1, round(n * val_frac))
     split_of = {d: "train" for d in dates[: n - n_val - n_test]}
@@ -94,6 +105,9 @@ def main(n_deepcuts: int, val_frac: float, test_frac: float, seed: int):
 
     print(f"\nWrote data/sampled.csv: {len(out):,} rows")
     print(out.groupby("split")["prompt_uid"].nunique().rename("prompts").to_string())
+    rng_dates = out.groupby("split")["date"].agg(["min", "max", "nunique"]).rename(
+        columns={"min": "first day", "max": "last day", "nunique": "days"})
+    print("\nDays in each set:\n" + rng_dates.to_string())
     print("\nRows per tier:\n" + out["tier"].value_counts().to_string())
 
 
@@ -103,5 +117,7 @@ if __name__ == "__main__":
     ap.add_argument("--val-frac", type=float, default=0.15)
     ap.add_argument("--test-frac", type=float, default=0.15)
     ap.add_argument("--seed", type=int, default=340)
+    ap.add_argument("--random-split", type=int, default=None, metavar="SEED",
+                    help="split whole days at random with this seed instead of by date")
     a = ap.parse_args()
-    main(a.deepcuts, a.val_frac, a.test_frac, a.seed)
+    main(a.deepcuts, a.val_frac, a.test_frac, a.seed, a.random_split)
