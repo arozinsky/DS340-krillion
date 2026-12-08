@@ -72,6 +72,10 @@ def main():
         real_tier, real_pts = real[0]
         # fallback: first answer in the model's order that the game accepts (in the archive)
         fb = next((i for i, (t, _) in enumerate(real) if t != "not in bank"), None)
+        # alternative play rule: highest expected points (with and without fallback)
+        order_e = out["exp_points"].to_numpy().argsort()[::-1]
+        real_e = [real[i] for i in order_e]
+        fb_e = next((r for r in real_e if r[0] != "not in bank"), None)
         rows.append(dict(
             date=prompts.at[u, "date"], day_number=prompts.at[u, "day_number"], split=split[u],
             prompt_uid=u, prompt_text=text, pick=pick["answer"],
@@ -84,6 +88,8 @@ def main():
             fallback_rank=(fb + 1) if fb is not None else None,
             fallback_tier=real[fb][0] if fb is not None else "none accepted",
             fallback_points=float(real[fb][1]) if fb is not None else 0.0,
+            exp_pick_points=float(real_e[0][1]),
+            exp_fallback_points=float(fb_e[1]) if fb_e is not None else 0.0,
         ))
         if i % 100 == 0:
             print(f"  {i}/{len(uids)}")
@@ -102,6 +108,8 @@ def main():
         best_possible_total=("best_in_list", "sum"),
         random_total=("random_answer", "sum"),
         fallback_total=("fallback_points", "sum"),
+        exp_total=("exp_pick_points", "sum"),
+        exp_fallback_total=("exp_fallback_points", "sum"),
         tiers_correct=("tier_match", "sum"),
         krillions_found=("real_tier", lambda s: int((s == "krillion").sum())),
     ).reset_index()
@@ -133,6 +141,13 @@ def main():
                   f"{(g['real_total'] > g['random_total']).mean():>16.0%}")
     print("(model pick and random: a rejected answer scores 0. w/ fallback: if the pick is rejected, play the")
     print(" model's next answer until one is accepted. best in list = best accepted answer GPT listed)")
+    print("\n=== Play rule comparison on the same games: highest P(One in a Krillion) vs highest expected points ===")
+    print(f"{'split':<7}{'games':>7}{'P(K) pick':>11}{'exp pick':>10}{'P(K) + fallback':>17}{'exp + fallback':>16}")
+    for name in ["train", "val", "test", "ALL"]:
+        g = games if name == "ALL" else games[games["split"] == name]
+        if len(g):
+            print(f"{name:<7}{len(g):>7}{g['real_total'].mean():>11.1f}{g['exp_total'].mean():>10.1f}"
+                  f"{g['fallback_total'].mean():>17.1f}{g['exp_fallback_total'].mean():>16.1f}")
     fbq = q[q["real_tier"] == "not in bank"]
     if len(fbq):
         print(f"Fallback used on {len(fbq)} of {len(q)} questions; accepted answer found at median "
