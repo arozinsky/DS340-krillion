@@ -1,45 +1,14 @@
 """
-Step 3: train Part 2 — the tier classifier and the One-in-a-Krillion ranker.
-
-Reads   data/sampled.csv                 (prepare_data.py)
-        data/llm_features.csv            (llm_features.py; optional — used if present)
-Writes  models/tier_clf.json, models/krillion_ranker.json, models/meta.json
-        results/<split>_predictions_<tag>.csv  (top-10 candidates + probabilities per prompt)
-        results/metrics_<tag>.json, results/experiments.csv (one row per run)
+Train Part 2 — the tier classifier and the One-in-a-Krillion ranker.
 
 Model A  Tier classifier: plankton / schooler / rare / deepcut.
          --tier-model multiclass (default): one XGBoost model, tiers treated as separate labels.
          --tier-model ordinal: tiers treated as ORDERED (Frank & Hall): three yes/no XGBoost
            models answer "is it above Plankton?", "above Schooler?", "above Rare?", and their
-           answers are combined into a probability for each tier.
-         Ordered metrics are always reported: within-one-tier accuracy, mean tier error,
-         mean point error, and "big misses" (off by 2+ tiers).
-         --tune-deepcut: before picking the most likely tier, multiply the Deep Cut
-           probability by a factor w (0.5-3.0), choosing w on the VALIDATION set to give the
-           best macro-F1. w > 1 means "call Deep Cut more readily". Only the tier labels
-           change; the probabilities, expected points and the ranker are not affected.
+           answers are combined into a probability for each tier
 Model B  Krillion ranker (XGBoost ranking, grouped by prompt). Scores are turned into
          probabilities with a softmax over each prompt's candidates; the softmax temperature
          is fit on the validation set so the probabilities are calibrated.
-         --rank-labels graded (default): every answer gets a relevance by tier (Plankton 0,
-           Schooler 1, Rare 2, Deep Cut 3, One in a Krillion 5), so every pair of answers
-           teaches the ranker something. --rank-labels binary: only the winner counts (old).
-         --rank-objective pairwise (default) | ndcg.
-         --ensemble N: train N rankers with different seeds and average their scores.
-Decision rules compared on test prompts:
-         (1) top-ranked candidate, (2) max expected points, (3) random candidate,
-         (4) random candidate the classifier calls Deep Cut.
-
-Usage:  python train_part2.py --no-llm --tag baseline         # reports on VALIDATION
-        python train_part2.py --no-llm --rank-labels binary --tier-model multiclass --ensemble 1  # old setup
-        python train_part2.py --no-llm --ensemble 5 --tier-model ordinal --tag new
-        python train_part2.py --no-llm --tier-model ordinal --tune-deepcut --tag dc
-        python train_part2.py --no-llm --drop-group wordfreq --tag no_wordfreq
-        python train_part2.py --no-llm --class-weights none --tag w_none
-        python train_part2.py --no-llm --eval test --tag final  # final numbers only
-        python train_part2.py --no-llm        # ignore llm_features.csv
-        python train_part2.py --covered-only  # only prompts that have LLM features
-        python train_part2.py --no-llm --clues data/gpt_clues.csv --covered-only   # Cooper's clues
 """
 import argparse
 import json
@@ -53,9 +22,8 @@ from wordfreq import tokenize, zipf_frequency
 from xgboost import XGBClassifier, XGBRanker
 
 DATA, MODELS, RESULTS = Path("data"), Path("models"), Path("results")
-TIERS = ["plankton", "schooler", "rare", "deepcut"]          # classifier classes
+TIERS = ["plankton", "schooler", "rare", "deepcut"]          
 POINTS = {"plankton": 10, "schooler": 30, "rare": 60, "deepcut": 85, "krillion": 100}
-# ranker relevance for --rank-labels graded; the winner gets a clear gap above Deep Cut
 RANK_RELEVANCE = {"plankton": 0, "schooler": 1, "rare": 2, "deepcut": 3, "krillion": 5}
 LLM_COLS = ["lp_sum", "lp_mean", "lp_uncond_sum", "pmi", "n_tok",
             "samp_freq", "samp_partial", "clever_freq", "clever_partial"]
@@ -63,7 +31,6 @@ STOP = {"name", "a", "an", "the", "of", "or", "and", "in", "that", "is", "with",
         "for", "to", "on", "by", "any", "something", "its", "isn't", "can't", "don't"}
 
 
-# ----------------------------------------------------------------------------- features
 def basic_features(df: pd.DataFrame) -> pd.DataFrame:
     """Features computable for ANY candidate answer of a NEW prompt (no archive info)."""
     a = df["answer"].astype(str)
@@ -84,9 +51,7 @@ def basic_features(df: pd.DataFrame) -> pd.DataFrame:
         zmin.append(min(z)); zmean.append(float(np.mean(z))); zmax.append(max(z))
         zfirst.append(z[0]); zlast.append(z[-1])
     f["zipf_full"], f["zipf_min"], f["zipf_mean"], f["zipf_max"] = zf, zmin, zmean, zmax
-    # last word is often the "head noun" (gibbon in Skywalker hoolock gibbon); first word the modifier
     f["zipf_first"], f["zipf_last"] = zfirst, zlast
-    # "fun name" signal: familiar words, unfamiliar combination (e.g. Skywalker hoolock gibbon)
     f["zipf_gap"] = f["zipf_max"] - f["zipf_full"]
 
     def overlap(row):
@@ -106,11 +71,8 @@ def add_relative(df, f, cols):
     return f
 
 
-# ----------------------------------------------------------------------------- clue files
 SKIP_CLUE_COLS = {"prompt_uid", "norm", "candidate", "prompt_text", "prompt_type",
-                  "word_count", "char_len",            # ids, text, or duplicates of our features
-                  # answers from the archive itself (alias_matching.py output) -> would leak the
-                  # real tier into the features, so they are never used as clues:
+                  "word_count", "char_len",          
                   "matched_bank_answer", "true_tier", "true_score", "is_exact_match",
                   "is_alias_match", "is_playable", "passed_verifier"}
 
@@ -125,8 +87,6 @@ def prepare_clues(clues: pd.DataFrame) -> pd.DataFrame:
     if "candidate" in clues.columns:
         name = clues["candidate"].astype(str)
         if "matched_bank_answer" in clues.columns:
-            # alias_matching.py found the archive spelling (e.g. "Bilbo Baggins" -> "Bilbo"):
-            # use it only to line the clue up with the right archive answer
             mb = clues["matched_bank_answer"].astype(str)
             name = mb.where((mb != "") & (mb.str.lower() != "nan"), name)
         clues["norm"] = name.map(normalize)
@@ -136,16 +96,14 @@ def prepare_clues(clues: pd.DataFrame) -> pd.DataFrame:
             continue
         num = pd.to_numeric(clues[c], errors="coerce")
         if num.notna().all():
-            clues[c] = num                                  # numbers stored as text
-        elif clues[c].nunique() <= 10:                      # e.g. generation_pass -> 0/1 columns
+            clues[c] = num                                 
+        elif clues[c].nunique() <= 10:                      
             clues = pd.concat([clues, pd.get_dummies(clues[c], prefix=c, dtype=int)], axis=1)
     keep = ["prompt_uid", "norm"] + [c for c in clues.columns if c not in SKIP_CLUE_COLS
                                      and pd.api.types.is_numeric_dtype(clues[c])]
-    # one row per answer; if GPT listed it twice, keep the strongest evidence
     return clues[keep].groupby(["prompt_uid", "norm"], as_index=False).max()
 
 
-# ----------------------------------------------------------------------------- helpers
 def softmax_by_group(scores, groups, T):
     s = pd.Series(scores / T, index=groups.index)
     s = s - s.groupby(groups).transform("max")
@@ -251,7 +209,6 @@ def group_of(col: str) -> str:
     return "surface"
 
 
-# ----------------------------------------------------------------------------- main
 def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str | None = None,
          drop_groups=(), weight_mode: str = "balanced", eval_split: str = "val", tag: str = "run",
          tier_model: str = "multiclass", rank_labels: str = "graded",
@@ -259,8 +216,6 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     MODELS.mkdir(exist_ok=True); RESULTS.mkdir(exist_ok=True)
     df = pd.read_csv(DATA / "sampled.csv", keep_default_na=False)
     if covered_only:
-        # Use only prompts that have LLM features, so runs with and without --no-llm
-        # are compared on exactly the same prompts.
         src = clues_path or (DATA / "llm_features.csv")
         covered = set(pd.read_csv(src, usecols=["prompt_uid"])["prompt_uid"])
         df = df[df["prompt_uid"].isin(covered)]
@@ -283,8 +238,6 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     else:
         print("No LLM features (run llm_features.py to add them).")
     if clues_path:
-        # External clue file (e.g. from Cooper's GPT generator): one row per (prompt_uid, norm)
-        # plus any numeric columns. Answers the generator never listed get 0 (= "never said").
         clues = pd.read_csv(clues_path, keep_default_na=False)
         clues = prepare_clues(clues)
         clue_cols = [c for c in clues.columns if c not in ("prompt_uid", "norm")
@@ -295,15 +248,14 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
         in_cov = df["prompt_uid"].isin(covered_prompts).to_numpy()
         for c in clue_cols:
             col = m[c].to_numpy(dtype=float, copy=True)
-            col[np.isnan(col) & in_cov] = 0.0       # prompt was run, answer never came up
-            X[f"clue_{c}"] = col                     # prompt never run -> stays NaN
+            col[np.isnan(col) & in_cov] = 0.0       
+            X[f"clue_{c}"] = col                  
         print(f"Using clue file {clues_path}: columns {clue_cols}; "
               f"{len(covered_prompts)} prompts covered; "
               f"{(m[clue_cols[0]].notna()).mean():.0%} of rows matched an answer the generator listed")
         rel_cols += [f"clue_{c}" for c in clue_cols]
     X = add_relative(df, X, rel_cols)
     if drop_groups:
-        # dropping a group also drops its within-prompt (_pct/_z) versions
         base = lambda c: group_of(re.sub(r"_(pct|z)$", "", c))
         X = X[[c for c in X.columns if group_of(c) not in drop_groups and base(c) not in drop_groups]]
         print(f"Dropped feature groups: {list(drop_groups)}")
@@ -318,7 +270,6 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     for s in sp:
         print(f"  {s}: {df.loc[sp[s], 'prompt_uid'].nunique()} prompts, {sp[s].sum():,} rows")
 
-    # ---------------- Model A: tier classifier ----------------
     print("\n=== Model A: tier classifier ===")
     nk = (df["tier"] != "krillion").to_numpy()
     y = df["tier"].map({t: i for i, t in enumerate(TIERS)})
@@ -333,7 +284,7 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     clf.fit(X[tr], y[tr], sample_weight=class_weights(y[tr], weight_mode),
             eval_set=[(X[va], y[va])], sample_weight_eval_set=[class_weights(y[va], weight_mode)],
             verbose=False)
-    tier_proba = clf.predict_proba(X)  # for every row (incl. krillion rows) -> expected points
+    tier_proba = clf.predict_proba(X)  
     DC = TIERS.index("deepcut")
 
     def labels_from(proba, w):
@@ -344,7 +295,6 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
 
     dc_weight = 1.0
     if tune_deepcut:
-        # choose w on VALIDATION only, then apply it unchanged to the evaluation split
         yv, pv = y[va].astype(int).to_numpy(), tier_proba[va]
         grid = np.round(np.arange(0.5, 3.0001, 0.1), 2)
         tune = []
@@ -377,7 +327,6 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
           f"expected-point error {om['tier_exp_point_error']:.1f} pts | off by 2+ tiers "
           f"{om['tier_big_misses']:.1%}")
 
-    # ---------------- Model B: krillion ranker ----------------
     print("\n=== Model B: One-in-a-Krillion ranker ===")
     is_k = (df["tier"] == "krillion").astype(int).to_numpy()
     has_k = df.groupby("prompt_uid")["tier"].transform(lambda t: (t == "krillion").any()).to_numpy()
@@ -397,8 +346,6 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
         rk.fit(X[rtr], rel[rtr], qid=qid[rtr],
                eval_set=[(X[rva], rel[rva])], eval_qid=[qid[rva]], verbose=False)
         s_i = rk.predict(X)
-        # rank each answer within its own question (1.0 = best in that question), so every
-        # ranker gets an equal vote no matter how spread out its raw scores are
         all_scores.append(pd.Series(s_i).groupby(df["prompt_uid"].to_numpy()).rank(pct=True).to_numpy())
         rankers.append(rk)
     scores = np.mean(all_scores, axis=0)
@@ -417,7 +364,6 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     base = sum(df[f"p_{t}"] * POINTS[t] for t in TIERS)
     df["exp_points"] = df["p_krillion"] * 100 + (1 - df["p_krillion"]) * base
 
-    # ---------------- evaluation on the chosen split ----------------
     rng = np.random.default_rng(seed)
     test = df[rte].copy()
     rows, preds = [], []
@@ -456,7 +402,6 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
     print("Note: candidates are the downsampled archive list, so hit rates are optimistic vs the"
           "\nfull list. Rerun prepare_data.py with a larger --deepcuts to test a harder setting.")
 
-    # ---------------- importances + save ----------------
     rank_imp = np.mean([r.feature_importances_ for r in rankers], axis=0)
     for name, values in [("tier classifier", clf.feature_importances_), ("ranker", rank_imp)]:
         imp = pd.Series(values, index=feat_names).sort_values(ascending=False)
@@ -481,7 +426,6 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
         "temperature": float(T), "n_eval_prompts": int(len(ev)),
     }
     (RESULTS / f"metrics_{tag}.json").write_text(json.dumps(metrics, indent=2))
-    # one row per run -> results/experiments.csv is your results table
     row = {"tag": tag, "eval_split": eval_split, "dropped": "+".join(drop_groups) or "-",
            "class_weights": weight_mode, "llm": "lp_sum" in X, "clues": bool(clues_path),
            "covered_only": covered_only, "n_features": len(feat_names),
@@ -490,7 +434,7 @@ def main(use_llm: bool, seed: int, covered_only: bool = False, clues_path: str |
            "n_train_rows": int(tr.sum()), **{k: round(v, 4) for k, v in metrics.items()}}
     log = RESULTS / "experiments.csv"
     new = pd.DataFrame([row])
-    if log.exists():   # re-write so new columns line up with older runs (blank for old rows)
+    if log.exists():   
         new = pd.concat([pd.read_csv(log), new], ignore_index=True)
     new.to_csv(log, index=False)
     print(f"\nSaved models/ and results/ (this run logged as '{tag}' in results/experiments.csv).")

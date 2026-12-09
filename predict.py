@@ -1,28 +1,12 @@
 """
 Use the trained Part 2 models on a NEW Krillion question.
 
-Live mode: type a question, get a ranked answer list and the answer to play.
-    python predict.py "Name a country with the letter L in its name"
-    python predict.py "Name a mythical creature" --top 15 --save
-
-  1. Cooper's generator (openai_answer_bank_gen.py, used as-is) asks GPT for candidate answers,
-     exactly as it did for the clue file: route -> generate -> verifier (score >= 4, or 5 for
-     open-ended questions) -> letter filter. Needs OPENAI_API_KEY in .env and internet.
-  2. The same features as training are computed for each candidate (word frequency,
-     within-question ranks, GPT clues).
-  3. The saved models in models/ predict each answer's tier (Model A) and rank the answers to
-     find the One in a Krillion (Model B).
-  4. "Play" = the ranker's #1 answer (the decision rule chosen on validation).
-
 End-to-end check: score the whole pipeline on archive questions, using GPT lists that were
-already generated (no API calls, free):
+already generated:
     python predict.py --evaluate test
     python predict.py --evaluate test --candidates data/candidates_all.csv
   For each question: take GPT's candidate list, let the model pick, and score the pick with
   the archive's real tier (0 points if the pick is not in the game's answer bank).
-
-Uses the models from the LAST train_part2.py run (models/ + models/meta.json), so retrain your
-final configuration once before using this.
 """
 import argparse
 import importlib.util
