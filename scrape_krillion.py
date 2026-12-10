@@ -1,5 +1,5 @@
 """
-Scrape the krilliongame.com Krillion archive into tidy CSVs.
+Scrape the krilliongame.com Krillion archive into CSVs.
 
 Each dated page (/krillion-answers/YYYY-MM-DD/) embeds its full answer data as JSON in
 <script id="krilling-practice-data" type="application/json">, shaped like:
@@ -13,7 +13,6 @@ Outputs:
 
 Usage:  pip install requests beautifulsoup4 pandas
         python scrape_krillion.py            # all dates
-        python scrape_krillion.py --limit 3  # quick test
 """
 import argparse, json, time
 from pathlib import Path

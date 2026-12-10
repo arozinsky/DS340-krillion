@@ -1,19 +1,8 @@
 """
-Krillion Candidate Answer-Bank Generator (Precision & Deep-Cut Focused).
+Krillion Candidate Answer-Bank Generator (LLM-only, Deep Cut/Rare-focused).
 
-Key Upgrades:
-  1. Drops noisy raw Wikidata generation (eliminates ~94% invalid Wikidata noise).
-  2. Automatic 3-Way Prompt Router (no prompt-specific overfitting):
-       - letter_constrained : Generates broad valid matches + deterministic Python letter filter
-       - general_deep_cut   : "Obvious Anchor" pass -> "Exclude-the-Obvious" Deep-Cut passes
-       - open_ended         : Canonical dictionary-headword passes + strict score==5 verifier gate
-  3. Unicode diacritic-aware normalization (e.g., Éowyn <-> Eowyn).
-  4. Saves ML-ready metadata (prompt_type, generation_pass, pass_votes, verifier_score, word_count)
-     and prints diagnostic precision/tier breakdowns per pass and prompt type.
-
-Terminal Usage:
-  python generate_candidates.py --sample 10 --seed 42
-  python generate_candidates.py --sample 25 --seed 99
+What we ran in the terminal for our test:
+    python generate_candidates.py --sample 10 --seed 42
 """
 import argparse
 import os
@@ -43,7 +32,6 @@ DEFAULT_SEED = 42     # Reproducible random seed
 PROMPTS_CSV = Path("data/prompts.csv")
 ANSWERS_CSV = Path("data/answers.csv")
 OUT_CSV = Path("data/candidates.csv")
-# ===========================================================================
 
 TOKEN_USAGE = {"input": 0, "output": 0}
 CLIENT: OpenAI | None = None
@@ -156,10 +144,10 @@ def apply_letter_filter(prompt_text: str, candidates: list[str]) -> list[str]:
 
 def classify_prompt_type(prompt_text: str) -> str:
     """
-    Routes each prompt into one of three generation strategies:
-      - 'letter_constrained' : Explicit spelling/letter rule detected
-      - 'open_ended'         : Abstract, functional, or descriptive concepts (high paraphrase risk)
-      - 'general_deep_cut'   : Standard named-entity or taxonomic category
+    Categorizes each prompt into one of three generation strategies:
+      - 'letter_constrained': Explicit spelling/letter rule detected
+      - 'open_ended': Abstract, functional, or descriptive concepts (high paraphrase risk)
+      - 'general_deep_cut': Standard taxonomic category
     """
     if has_letter_constraint(prompt_text):
         return "letter_constrained"
@@ -192,7 +180,7 @@ CANONICAL_RULES = (
 
 def generate_for_prompt(prompt_text: str, prompt_type: str) -> dict[str, dict]:
     """
-    Generates candidates tailored to prompt_type and returns a dict keyed by normalized string:
+    Generates candidates tailored to prompt_type and returns a dict that is keyed by normalized string:
       norm -> {"candidate": str, "generation_pass": str, "pass_votes": int}
     """
     pool: dict[str, dict] = {}
@@ -241,7 +229,7 @@ def generate_for_prompt(prompt_text: str, prompt_type: str) -> dict[str, dict]:
             raw_sup2 = call_llm(sys_sup2, user_sup2, temperature=0.4, max_tokens=900)
             add_batch(parse_lines(raw_sup2), "letter_superset_p2")
         else:
-            # Broad category fallback: prompt with the letter rule + hard Python regex filter
+            # Broad category fallback: prompt with the letter rule + Python regex filter
             sys_p1 = (
                 "List up to 35 well-known and moderately known strictly valid canonical answers that obey "
                 "every rule (including letter rules) in the trivia prompt. Check spelling carefully.\n"
@@ -261,7 +249,7 @@ def generate_for_prompt(prompt_text: str, prompt_type: str) -> dict[str, dict]:
             add_batch(parse_lines(raw_p2), "letter_p2")
 
     elif prompt_type == "open_ended":
-        # Pass 1: Standard canonical terms (temperature=0.25 to minimize paraphrase drift)
+        # Pass 1: Standard terms (temperature=0.25 to minimize paraphrase drift)
         sys_p1 = (
             "List up to 25 indisputable, standard single-concept or technical dictionary terms "
             "that directly answer the trivia prompt. Avoid vague or overly broad umbrella words.\n"
@@ -271,7 +259,7 @@ def generate_for_prompt(prompt_text: str, prompt_type: str) -> dict[str, dict]:
         p1_items = parse_lines(raw_p1)
         add_batch(p1_items[:12], "obvious_anchor")
 
-        # Pass 2: Exclude-the-Obvious specific canonical terms
+        # Pass 2: Exclude-the-Obvious specific terms
         exclude_str = ", ".join(p1_items[:20])
         sys_p2 = (
             "List up to 25 more specific, established canonical terms that answer the trivia prompt, "
@@ -283,7 +271,7 @@ def generate_for_prompt(prompt_text: str, prompt_type: str) -> dict[str, dict]:
         add_batch(parse_lines(raw_p2), "deep_cut_p1")
 
     else:  # "general_deep_cut"
-        # Step A: Obvious Anchor Pass (captures safe baseline + builds exclusion list)
+        # Step A: Obvious Pass (captures safe baseline + builds exclusion list)
         sys_anchor = (
             "List the 15 most obvious, everyday answers that almost anyone would think of first "
             "for this trivia prompt.\n" + CANONICAL_RULES
@@ -306,7 +294,7 @@ def generate_for_prompt(prompt_text: str, prompt_type: str) -> dict[str, dict]:
         dc1_items = parse_lines(raw_dc1)
         add_batch(dc1_items, "deep_cut_p1")
 
-        # Step B2: Exclude-the-Obvious Deep-Cut Pass 2 (cross-domain / deeper cut)
+        # Step B2: Exclude-the-Obvious Deep-Cut Pass 2
         combined_exclude = (exclude_list + dc1_items)[:35]
         sys_dc2 = (
             "Think across different regions, eras, sub-genres, or specializations of the trivia prompt, "
