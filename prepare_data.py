@@ -1,10 +1,14 @@
 """
-Step 1: clean the scraped archive, split by date, and downsample Deep Cuts.
+Clean the scraped archive, split by date, and downsample Deep Cuts.
 
-Reads   data/prompts.csv, data/answers.csv   (from scrape_krillion.py)
-Writes  data/sampled.csv                     (one row per kept answer)
-
+<<<<<<< HEAD
 Usage (Terminal code):  python prepare_data.py                    # 50 Deep Cuts per prompt, split by date
+=======
+Why downsample: ~97% of answers are Deep Cut. We keep EVERY non-Deep-Cut answer
+(Plankton / Too Clever / Schooler / Rare / One in a Krillion) and a random sample
+of Deep Cuts per prompt. `weight` records how many real Deep Cuts each sampled
+row stands for, in case you want true-distribution metrics later.
+>>>>>>> 560e024be9bf49416f6b386c02c701edf79e75ab
 """
 import argparse
 import re

@@ -1,26 +1,7 @@
 """
 Day-by-day scores: what the model predicted vs what the archive says.
 
-For every question that Cooper's generator covered (data/candidates_all.csv), this script
-1. scores GPT's list with the saved Part 2 models (same code and play rule as predict.py),
-2. takes the model's #1 pick,
-3. records the points Part 2 PREDICTED for that pick (from Model A's tier, e.g. Deep Cut = 85),
-4. looks up the pick's REAL tier in the archive (e.g. Rare = 60; not in the answer bank = 0).
-
-Then it adds the questions up by dive day and prints, for each day, the predicted and real
-totals and averages, plus an overall summary by split.
-
-    python daily_scores.py                          # all days
-    python daily_scores.py --split test             # only test days
-    python daily_scores.py --out results/my.csv     # where to save the per-day table
-
-Saves:
-    results/daily_scores.csv       one row per day
-    results/daily_questions.csv    one row per question (pick, predicted tier/points, real tier/points)
-
-Note: train days are questions the models were trained on, so their scores are optimistic.
-Validation and test days are the fair ones.
-Uses the models in models/ (the last train_part2.py run).
+For every question that the generator covered - scores, sorts, and records the picks, then looks up real tier
 """
 import argparse
 from pathlib import Path
@@ -97,7 +78,6 @@ def main():
     q["tier_match"] = q["predicted_tier"] == q["real_tier"].replace({"tooclever": "plankton"})
     q["difference"] = q["real_points"] - q["predicted_points"]
 
-    # ---------- per day
     day = q.groupby(["date", "day_number", "split"]).agg(
         questions=("prompt_uid", "size"),
         predicted_total=("predicted_points", "sum"),
@@ -128,7 +108,6 @@ def main():
     print("\n=== Per day: model's #1 pick, predicted points (Part 2) vs real points (archive) ===")
     print(show.to_string(index=False))
 
-    # ---------- simulated daily games (days with all 7 prompts; max 700 points)
     games = day[day["questions"] == 7]
     print("\n=== Simulated daily game: total points over the day's 7 prompts (max 700) ===")
     print(f"{'split':<7}{'games':>7}{'model pick':>12}{'w/ fallback':>13}{'random GPT':>12}{'best in list':>14}{'model > random':>16}")
@@ -153,7 +132,6 @@ def main():
         print(f"Fallback used on {len(fbq)} of {len(q)} questions; accepted answer found at median "
               f"rank {fbq['fallback_rank'].median():.0f}, worth {fbq['fallback_points'].mean():.1f} pts on average")
 
-    # ---------- overall
     print("\n=== Overall (average per question; max 100) ===")
     print(f"{'split':<7}{'days':>6}{'questions':>11}{'predicted':>11}{'real':>8}{'real-pred':>11}"
           f"{'best in list':>14}{'tier right':>12}{'krillions':>11}")

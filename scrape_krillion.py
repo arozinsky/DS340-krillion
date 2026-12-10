@@ -10,9 +10,12 @@ Outputs:
   data/prompts.csv  -> prompt_uid, date, day_number, prompt_id, prompt_text, n_answers
   data/answers.csv  -> prompt_uid, answer, tier, score
   data/raw/<date>.json (cached raw JSON so you never need to re-download)
+<<<<<<< HEAD
 
 Usage:  pip install requests beautifulsoup4 pandas
         python scrape_krillion.py            # all dates
+=======
+>>>>>>> 560e024be9bf49416f6b386c02c701edf79e75ab
 """
 import argparse, json, time
 from pathlib import Path
